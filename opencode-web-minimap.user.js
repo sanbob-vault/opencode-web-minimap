@@ -1936,6 +1936,7 @@
         btn.type = 'button';
         btn.className = 'oc-qnav-item';
         btn.setAttribute('aria-label', `Сообщение ${i + 1}`);
+        btn.setAttribute('aria-keyshortcuts', 'B');
 
         const bar = document.createElement('span');
         bar.className = 'oc-qnav-bar';
@@ -2105,6 +2106,34 @@
       (target.isContentEditable ||
         /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) ||
         Boolean(target.closest('[contenteditable="true"]')));
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key.toLowerCase() !== 'b') return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.defaultPrevented || e.isComposing || e.repeat) return;
+      if (isEditableTarget(e.target)) return;
+
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const tick = target.closest('.oc-qnav-item');
+      if (!tick || !rail.contains(tick) || popover.contains(target)) return;
+
+      const index = itemButtons.indexOf(tick);
+      const turn = index >= 0 ? orderedTurns[index] : null;
+      if (!turn) return;
+
+      e.preventDefault();
+      const isNow = toggleBookmark(turn.id);
+      tick.classList.toggle('is-bookmarked', isNow);
+
+      if (hoveredTurnId === turn.id) {
+        popBookmarkBtn.classList.toggle('is-bookmarked', isNow);
+        popBookmarkBtn.setAttribute('aria-pressed', String(isNow));
+        popBookmarkSvg.setAttribute('fill', isNow ? 'currentColor' : 'none');
+      }
+
+      updateWave();
+    });
 
     if (CONFIG.enableHotkeys) {
       window.addEventListener('keydown', (e) => {
