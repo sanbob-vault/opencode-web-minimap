@@ -90,7 +90,7 @@
 | 16 | 200 ходов | Rail 200 тиков, pitch 8px, rail скроллится | PASS (mock 200) |
 | 18 | API 500 | Rail 5 тиков из DOM, warning-спама нет | PASS (mock) |
 | 20 | Light/dark contrast | Расчётный контраст неактивного тика к rail: dark 3.55:1, light 3.97:1; focus-visible ring `box-shadow: 0 0 0 2px` | PASS (расчёт) |
-| 21 | Reduced motion + coarse pointer | `matchMedia` true; ширина тиков без волны, `transition-duration: 0s`, `Element.animate` не вызывается; coarse pointer скрывает rail и popover | PASS |
+| 21 | Reduced motion + coarse pointer | `matchMedia` true; ширина тиков без волны, `transition-duration: 0s`, `Element.animate` не вызывается; coarse pointer (mobile device metrics + touch emulation) скрывает rail и popover | PASS |
 | 22 | Сломан viewport/timeline | Один warning с `scriptVersion`, href, title, missing; rail скрыт | PASS |
 | 23 | Deep link на поздний ход | Реальная сессия: target смонтирован, `scrollTop=5258`, 4 тика | PASS (real) |
 | 24 | Поздний strong marker | До 1 с: root нет, storage нет, API-ответ уже в памяти. После маркера: rail 5 тиков, storage записан | PASS (mock) |
