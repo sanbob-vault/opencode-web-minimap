@@ -205,6 +205,10 @@
     return basePath === decodedPath || basePath.startsWith(`${decodedPath}/`);
   };
 
+  const prefersReducedMotion = () =>
+    typeof matchMedia === 'function' &&
+    matchMedia('(prefers-reduced-motion: reduce)').matches;
+
   const readJsonStorage = (key, fallback) => {
     try {
       const raw = localStorage.getItem(key);
@@ -889,10 +893,12 @@
     style.textContent = `
       .oc-qnav-root,
       .oc-qnav-popover {
-        --qnav-tick: rgba(255, 255, 255, 0.22);
-        --qnav-tick-active: rgba(255, 255, 255, 0.78);
+        --qnav-tick: rgba(255, 255, 255, 0.38);
+        --qnav-tick-active: rgba(255, 255, 255, 0.82);
         --qnav-tick-hover: #ffffff;
         --qnav-tick-bookmark: #60a5fa;
+        --qnav-rail-bg: rgba(10, 12, 16, 0.38);
+        --qnav-rail-border: rgba(255, 255, 255, 0.06);
         --qnav-card-bg: rgba(24, 27, 35, 0.93);
         --qnav-card-border: rgba(255, 255, 255, 0.1);
         --qnav-card-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.28);
@@ -915,10 +921,12 @@
 
       .oc-qnav-root.oc-qnav-light,
       .oc-qnav-popover.oc-qnav-light {
-        --qnav-tick: rgba(15, 23, 42, 0.2);
-        --qnav-tick-active: rgba(15, 23, 42, 0.72);
+        --qnav-tick: rgba(15, 23, 42, 0.55);
+        --qnav-tick-active: rgba(15, 23, 42, 0.78);
         --qnav-tick-hover: #0f172a;
         --qnav-tick-bookmark: #2563eb;
+        --qnav-rail-bg: rgba(255, 255, 255, 0.62);
+        --qnav-rail-border: rgba(15, 23, 42, 0.08);
         --qnav-card-bg: rgba(255, 255, 255, 0.95);
         --qnav-card-border: rgba(15, 23, 42, 0.1);
         --qnav-card-shadow: 0 12px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
@@ -938,6 +946,11 @@
         scrollbar-width: none;
         padding: 8px 10px 8px 4px;
         pointer-events: auto;
+        background: var(--qnav-rail-bg);
+        border: 1px solid var(--qnav-rail-border);
+        border-radius: 12px;
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
       }
       .oc-qnav-rail::-webkit-scrollbar { display: none; }
 
@@ -1078,6 +1091,22 @@
       .oc-qnav-pop-body.is-empty {
         font-style: italic;
         opacity: 0.6;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .oc-qnav-bar,
+        .oc-qnav-popover,
+        .oc-qnav-bookmark-btn {
+          transition: none;
+          animation: none;
+        }
+      }
+
+      @media (pointer: coarse) {
+        .oc-qnav-root,
+        .oc-qnav-popover {
+          display: none !important;
+        }
       }
     `;
     document.head.appendChild(style);
@@ -1493,7 +1522,7 @@
         btn.classList.toggle('is-bookmarked', isBookmarked);
         btn.classList.toggle('is-hovered', i === hoveredIndex);
 
-        if (hoveredIndex === -1) {
+        if (hoveredIndex === -1 || prefersReducedMotion()) {
           bar.style.width = `${isBookmarked ? BOOKMARK_REST_WIDTH : REST_WIDTH}px`;
         } else {
           const dist = Math.abs(i - hoveredIndex);
@@ -1647,6 +1676,7 @@
     // --- Безопасная анимация найденного сообщения (без правки классов DOM) ---
     const flashElement = (el) => {
       if (!el || typeof el.animate !== 'function') return;
+      if (prefersReducedMotion()) return;
       const target = el.querySelector('[data-slot="session-turn-message-container"]') || el;
       const isLight = document.documentElement.dataset.colorScheme === 'light';
       const tint = isLight ? 'rgba(37, 99, 235, 0.14)' : 'rgba(96, 165, 250, 0.16)';
