@@ -1,0 +1,82 @@
+name: Bug report
+description: Сообщить о проблеме с OpenCode Web Minimap
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт. Пожалуйста, заполните версии и приложите warning от probe из console.
+
+  - type: input
+    id: opencode-version
+    attributes:
+      label: Версия OpenCode
+      description: Вывод `opencode --version`
+      placeholder: "2.2.6"
+    validations:
+      required: true
+
+  - type: input
+    id: userscript-version
+    attributes:
+      label: Версия userscript
+      description: Поле `@version` в установленном скрипте
+      placeholder: "2.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: browser
+    attributes:
+      label: Браузер и менеджер userscript
+      description: Например, Chromium 156 + Tampermonkey 5.x или Firefox + Violentmonkey
+      placeholder: "Chromium 156, Tampermonkey 5.x"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: ОС
+      placeholder: "Linux / macOS / Windows"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      description: Что открыли, куда нажали, что ожидали и что получили
+      placeholder: |
+        1. Открыть ...
+        2. Нажать ...
+        3. Ожидалось ...
+        4. Получилось ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: console-warning
+    attributes:
+      label: Console warning от probe
+      description: Скопируйте `[OpenCode Minimap] probe:` и соседние ошибки, если есть
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Скриншот или запись
+      description: Перетащите изображение/видео сюда, если проблема визуальная
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Дополнительный контекст
+      description: Network, настройки, особенности сервера (path-префикс, proxy, несколько серверов)
+    validations:
+      required: false

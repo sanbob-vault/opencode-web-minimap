@@ -1,0 +1,59 @@
+name: check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax
+        run: node --check opencode-web-minimap.user.js
+
+      - name: Parser tests
+        run: node --test tests/*.test.cjs
+
+      - name: Userscript metadata
+        run: node scripts/check-userscript.mjs
+
+      - name: Whitespace
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          zero='0000000000000000000000000000000000000000'
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git diff --check "$BASE_SHA...HEAD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "$zero" ]; then
+              git diff-tree --check --root -r "$HEAD_SHA"
+            else
+              git diff --check "$BEFORE...$HEAD_SHA"
+            fi
+          else
+            if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+              git diff --check HEAD^..HEAD
+            else
+              git diff-tree --check --root -r HEAD
+            fi
+          fi

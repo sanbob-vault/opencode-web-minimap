@@ -1,0 +1,41 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax
+        run: node --check opencode-web-minimap.user.js
+
+      - name: Parser tests
+        run: node --test tests/*.test.cjs
+
+      - name: Userscript metadata
+        run: node scripts/check-userscript.mjs
+
+      - name: Create GitHub release
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            opencode-web-minimap.user.js \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
