@@ -1620,10 +1620,21 @@
 
     window.addEventListener('resize', positionRail, { passive: true });
 
+    const isEditableTarget = (target) =>
+      target instanceof HTMLElement &&
+      (target.isContentEditable ||
+        /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) ||
+        Boolean(target.closest('[contenteditable="true"]')));
+
     if (CONFIG.enableHotkeys) {
       window.addEventListener('keydown', (e) => {
         if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+        if (e.defaultPrevented || e.isComposing) return;
+        if (isEditableTarget(e.target)) return;
+
+        const dialog = document.querySelector('[role="dialog"]');
+        if (dialog && dialog.getClientRects().length > 0) return;
         if (orderedTurns.length === 0) return;
 
         const activeIdx = itemButtons.findIndex((b) => b.classList.contains('is-active'));
