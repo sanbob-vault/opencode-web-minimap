@@ -2170,6 +2170,7 @@
       if (sig === lastRenderedSig) {
         root.style.display = 'block';
         positionRail();
+        updateTickLabels();
         refreshPopover();
         updateActiveTicks();
         return;
