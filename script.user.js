@@ -1,702 +1,1246 @@
 // ==UserScript==
 // @name         OpenCode Message Navigator (Codex Style)
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
-// @description  Элегантная навигация по сообщениям в локальном OpenCode в стиле Codex
+// @version      2.0.0
+// @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (() => {
   'use strict';
 
-  // Запускаемся только на страницах OpenCode
+  // --- Конфигурация ---
+  const CONFIG = {
+    side: 'left',            // 'left' или 'right' относительно области чата
+    offsetX: 4,              // отступ от края чата (4px аккуратно ложится в левый gutter)
+    minMessages: 1,          // минимум сообщений для показа шкалы
+    enableHotkeys: true,     // Alt + ArrowUp / Alt + ArrowDown
+    scrollTopMargin: 24,     // отступ сверху при прокрутке к сообщению (px)
+    maxSeekSteps: 26,        // предохранитель от бесконечного поиска
+    maxCachedSessions: 30,   // максимум сессий в localStorage
+    userPreviewLimit: 220,
+    assistantPreviewLimit: 280
+  };
+
+  const WAVE_WIDTHS = [28, 21, 15, 11];
+  const WAVE_BASE = 8;
+  const REST_WIDTH = 12;
+  const BOOKMARK_REST_WIDTH = 16;
+
+  // --- Хранилище (в памяти + localStorage) ---
+  const STORAGE_TURNS_KEY = 'oc-qnav-turns-v2';
+  const STORAGE_BOOKMARKS_KEY = 'oc-qnav-bookmarks-v2';
+
+  /** @type {Map<string, Map<string, any>>} sessionId -> Map<msgId, turnObj> */
+  const sessionStore = new Map();
+  let lastApiMeta = { origin: null, directory: null };
+  let onDataUpdated = null;
+
+  const cleanText = (str, limit = 0) => {
+    const s = (str || '').replace(/\s+/g, ' ').trim();
+    if (!limit || s.length <= limit) return s;
+    return s.slice(0, limit).trimEnd() + '…';
+  };
+
+  const getSessionId = () => {
+    const m = location.pathname.match(/\/session\/([^/?#]+)/);
+    return m ? m[1] : `path:${location.pathname}`;
+  };
+
+  const decodeServerOrigin = () => {
+    const m = location.pathname.match(/\/server\/([^/]+)/);
+    if (!m) return location.origin;
+    try {
+      const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+      const decoded = atob(b64 + pad);
+      if (/^https?:\/\//i.test(decoded)) return decoded.replace(/\/$/, '');
+    } catch { /* fallback */ }
+    return location.origin;
+  };
+
+  const readJsonStorage = (key, fallback) => {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const writeJsonStorage = (key, value) => {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch { /* ignore quota */ }
+  };
+
+  const getSessionMap = (sessionId) => {
+    let map = sessionStore.get(sessionId);
+    if (!map) {
+      map = new Map();
+      const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+      const saved = all[sessionId];
+      if (saved && Array.isArray(saved.items)) {
+        for (const item of saved.items) {
+          if (item && item.id) map.set(item.id, { ...item });
+        }
+      }
+      sessionStore.set(sessionId, map);
+    }
+    return map;
+  };
+
+  let persistTimer = 0;
+  const schedulePersist = (sessionId) => {
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      const map = sessionStore.get(sessionId);
+      if (!map) return;
+      const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+      all[sessionId] = {
+        updatedAt: Date.now(),
+        items: [...map.values()].map((t) => ({
+          id: t.id,
+          apiIndex: t.apiIndex ?? null,
+          rowIndex: t.rowIndex ?? null,
+          top: t.top ?? null,
+          userText: t.userText || '',
+          assistantText: t.assistantText || '',
+          fromApi: Boolean(t.fromApi)
+        }))
+      };
+      // Ограничиваем число сохранённых сессий (LRU)
+      const keys = Object.keys(all);
+      if (keys.length > CONFIG.maxCachedSessions) {
+        keys
+          .sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0))
+          .slice(0, keys.length - CONFIG.maxCachedSessions)
+          .forEach((k) => delete all[k]);
+      }
+      writeJsonStorage(STORAGE_TURNS_KEY, all);
+    }, 450);
+  };
+
+  const upsertTurn = (sessionId, id, patch) => {
+    if (!sessionId || !id) return false;
+    const map = getSessionMap(sessionId);
+    const prev = map.get(id) || {
+      id,
+      apiIndex: null,
+      rowIndex: null,
+      top: null,
+      userText: '',
+      assistantText: '',
+      fromApi: false
+    };
+
+    const next = { ...prev };
+    let changed = !map.has(id);
+
+    if (patch.apiIndex != null && next.apiIndex !== patch.apiIndex) {
+      next.apiIndex = patch.apiIndex;
+      changed = true;
+    }
+    if (patch.rowIndex != null && next.rowIndex !== patch.rowIndex) {
+      next.rowIndex = patch.rowIndex;
+      changed = true;
+    }
+    if (patch.top != null && Number.isFinite(patch.top)) {
+      if (next.top == null || Math.abs(next.top - patch.top) > 1) {
+        next.top = Math.round(patch.top);
+        changed = true;
+      }
+    }
+    if (patch.fromApi && !next.fromApi) {
+      next.fromApi = true;
+      changed = true;
+    }
+    if (patch.userText) {
+      const cleaned = cleanText(patch.userText, CONFIG.userPreviewLimit);
+      // Текст из API чище, чем из DOM — не затираем его DOM-версией
+      if (cleaned && (!next.userText || patch.fromApi || !next.fromApi)) {
+        if (next.userText !== cleaned) {
+          next.userText = cleaned;
+          changed = true;
+        }
+      }
+    }
+    if (patch.assistantText) {
+      const cleaned = cleanText(patch.assistantText, CONFIG.assistantPreviewLimit);
+      if (cleaned && (!next.assistantText || patch.fromApi || cleaned.length > next.assistantText.length)) {
+        if (next.assistantText !== cleaned) {
+          next.assistantText = cleaned;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      map.set(id, next);
+      schedulePersist(sessionId);
+    }
+    return changed;
+  };
+
+  // --- Парсер JSON-ответов OpenCode API ---
+  const extractPartsText = (parts) => {
+    if (!Array.isArray(parts)) return '';
+    const chunks = [];
+    for (const p of parts) {
+      if (!p || typeof p !== 'object') continue;
+      if (p.type === 'text' && !p.synthetic && !p.ignored && typeof p.text === 'string') {
+        const t = p.text.trim();
+        if (t) chunks.push(t);
+      }
+    }
+    return chunks.join(' ');
+  };
+
+  const ingestApiMessages = (fallbackSessionId, payload) => {
+    const list = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload?.messages)
+          ? payload.messages
+          : null;
+
+    if (!list || list.length === 0) return;
+
+    let anyChange = false;
+    let userCounter = 0;
+    let lastUserId = null;
+
+    for (const item of list) {
+      const info = item?.info && typeof item.info === 'object' ? item.info : item;
+      if (!info || typeof info.id !== 'string' || !info.role) continue;
+
+      const sid = info.sessionID || info.sessionId || fallbackSessionId;
+      const text = extractPartsText(item.parts || info.parts);
+
+      if (info.role === 'user') {
+        lastUserId = info.id;
+        if (upsertTurn(sid, info.id, {
+          apiIndex: userCounter++,
+          userText: text || '(без текста)',
+          fromApi: true
+        })) {
+          anyChange = true;
+        }
+      } else if (info.role === 'assistant') {
+        const parentId = info.parentID || info.parentId || lastUserId;
+        if (parentId && text) {
+          const existing = getSessionMap(sid).get(parentId);
+          // Сохраняем наиболее информативный фрагмент ответа (обычно итоговый текст)
+          if (!existing?.assistantText || text.length > existing.assistantText.length) {
+            if (upsertTurn(sid, parentId, { assistantText: text, fromApi: true })) {
+              anyChange = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (anyChange && typeof onDataUpdated === 'function') {
+      onDataUpdated();
+    }
+  };
+
+  // --- Пассивный перехват window.fetch (до загрузки SPA) ---
+  const nativeFetch = window.fetch.bind(window);
+  let fetchPatched = false;
+
+  const installFetchTap = () => {
+    if (fetchPatched) return;
+    fetchPatched = true;
+
+    window.fetch = function (input, init) {
+      const urlStr = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input?.url || '';
+
+      // Запоминаем directory-параметр OpenCode на случай ручной догрузки
+      if (urlStr.includes('/session')) {
+        try {
+          const parsed = new URL(urlStr, location.origin);
+          lastApiMeta.origin = parsed.origin;
+          const dirParam = parsed.searchParams.get('directory');
+          if (dirParam) lastApiMeta.directory = dirParam;
+          const headers = init?.headers || (input instanceof Request ? input.headers : null);
+          if (headers) {
+            const hDir = headers instanceof Headers
+              ? headers.get('x-opencode-directory')
+              : headers['x-opencode-directory'] || headers['X-Opencode-Directory'];
+            if (hDir) lastApiMeta.directory = hDir;
+          }
+        } catch { /* ignore */ }
+      }
+
+      const promise = nativeFetch(input, init);
+
+      const msgMatch = urlStr.match(/\/session\/([^/?#]+)\/message(?:\b|[/?#])/);
+      if (msgMatch) {
+        const sid = decodeURIComponent(msgMatch[1]);
+        promise.then((res) => {
+          if (!res || !res.ok) return;
+          const ct = res.headers?.get('content-type') || '';
+          if (!ct.includes('json')) return;
+          res.clone().json().then((data) => ingestApiMessages(sid, data)).catch(() => {});
+        }).catch(() => {});
+      }
+
+      return promise;
+    };
+  };
+
+  installFetchTap();
+
+  // --- Запуск UI после загрузки DOM ---
   const isOpenCodePage = () =>
     Boolean(document.getElementById('oc-theme-preload-script')) ||
+    Boolean(document.querySelector('[data-opencode-mounted]')) ||
     (document.documentElement.dataset.theme || '').startsWith('oc-') ||
     /\bOpenCode\b/i.test(document.title);
 
-  if (!isOpenCodePage()) return;
-
-  const CONFIG = {
-    side: 'left',           // 'left' или 'right' относительно области чата
-    offsetX: 14,            // отступ от края контейнера чата (px)
-    minMessages: 1,         // минимум сообщений для показа шкалы
-    enableHotkeys: true,    // Alt + ArrowUp / Alt + ArrowDown
-    scrollTopMargin: 28,    // отступ сверху при прокрутке к сообщению (px)
-    // Кастомные селекторы (при необходимости можно переопределить под свою сборку)
-    selectors: {
-      turn: '[data-component="session-turn"]',
-      user: '[data-slot="user-message-text"], [data-component="user-message"], [data-message-role="user"], [data-role="user"]',
-      assistant: '[data-slot="text-part-body"], [data-slot="session-turn-summary"], [data-component="markdown"], [data-message-role="assistant"], [data-role="assistant"]',
-      row: '[data-timeline-key], [data-message-id], [data-component="session-turn"]'
-    }
-  };
-
-  const WAVE_WIDTHS = [28, 21, 15, 11]; // ширины для дистанций 0, 1, 2, 3
-  const WAVE_BASE = 8;                  // ширина остальных рисок при наведении
-  const REST_WIDTH = 12;                // ширина рисок в покое
-  const BOOKMARK_REST_WIDTH = 16;
-
-  // --- Стили ---
-  const style = document.createElement('style');
-  style.id = 'oc-qnav-styles';
-  style.textContent = `
-    .oc-qnav-root {
-      --qnav-tick: rgba(255, 255, 255, 0.24);
-      --qnav-tick-active: rgba(255, 255, 255, 0.72);
-      --qnav-tick-hover: #ffffff;
-      --qnav-tick-bookmark: #60a5fa;
-      --qnav-card-bg: rgba(24, 27, 35, 0.92);
-      --qnav-card-border: rgba(255, 255, 255, 0.1);
-      --qnav-card-shadow: 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.28);
-      --qnav-title: rgba(244, 246, 250, 0.95);
-      --qnav-body: rgba(168, 177, 194, 0.82);
-      --qnav-icon: rgba(168, 177, 194, 0.7);
-      --qnav-icon-hover: #ffffff;
-      --qnav-highlight: rgba(96, 165, 250, 0.14);
-
-      position: fixed;
-      top: 50%;
-      transform: translateY(-50%);
-      z-index: 9999;
-      pointer-events: none;
-      user-select: none;
-      font-family: var(--font-family-text, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-    }
-
-    .oc-qnav-root.oc-qnav-light {
-      --qnav-tick: rgba(15, 23, 42, 0.2);
-      --qnav-tick-active: rgba(15, 23, 42, 0.68);
-      --qnav-tick-hover: #0f172a;
-      --qnav-tick-bookmark: #2563eb;
-      --qnav-card-bg: rgba(255, 255, 255, 0.94);
-      --qnav-card-border: rgba(15, 23, 42, 0.1);
-      --qnav-card-shadow: 0 12px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
-      --qnav-title: rgba(15, 23, 42, 0.94);
-      --qnav-body: rgba(71, 85, 105, 0.88);
-      --qnav-icon: rgba(100, 116, 139, 0.78);
-      --qnav-icon-hover: #0f172a;
-      --qnav-highlight: rgba(37, 99, 235, 0.1);
-    }
-
-    .oc-qnav-rail {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-start;
-      max-height: 68vh;
-      overflow-y: auto;
-      scrollbar-width: none;
-      padding: 8px 10px 8px 4px;
-      pointer-events: auto;
-    }
-    .oc-qnav-rail::-webkit-scrollbar { display: none; }
-
-    .oc-qnav-root[data-side="right"] .oc-qnav-rail {
-      align-items: flex-end;
-      padding: 8px 4px 8px 10px;
-    }
-
-    .oc-qnav-item {
-      display: flex;
-      align-items: center;
-      height: var(--qnav-pitch, 13px);
-      width: 34px;
-      cursor: pointer;
-      background: transparent;
-      border: 0;
-      padding: 0;
-      outline: none;
-    }
-    .oc-qnav-root[data-side="right"] .oc-qnav-item {
-      justify-content: flex-end;
-    }
-
-    .oc-qnav-bar {
-      display: block;
-      height: 2.5px;
-      width: 12px;
-      border-radius: 999px;
-      background: var(--qnav-tick);
-      transition:
-        width 150ms cubic-bezier(0.22, 1, 0.36, 1),
-        background-color 140ms ease,
-        opacity 140ms ease;
-    }
-
-    .oc-qnav-item.is-active .oc-qnav-bar {
-      background: var(--qnav-tick-active);
-    }
-
-    .oc-qnav-item.is-bookmarked .oc-qnav-bar {
-      background: var(--qnav-tick-bookmark);
-    }
-
-    .oc-qnav-item.is-hovered .oc-qnav-bar {
-      background: var(--qnav-tick-hover);
-      height: 2.5px;
-    }
-
-    .oc-qnav-popover {
-      position: fixed;
-      z-index: 10000;
-      width: 330px;
-      max-width: calc(100vw - 72px);
-      padding: 12px 14px;
-      border-radius: 12px;
-      background: var(--qnav-card-bg);
-      border: 1px solid var(--qnav-card-border);
-      box-shadow: var(--qnav-card-shadow);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      pointer-events: auto;
-      cursor: pointer;
-      opacity: 0;
-      transform: translateX(-4px) scale(0.985);
-      transition: opacity 130ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
-      visibility: hidden;
-    }
-
-    .oc-qnav-popover.is-open {
-      opacity: 1;
-      transform: translateX(0) scale(1);
-      visibility: visible;
-    }
-
-    .oc-qnav-pop-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 6px;
-    }
-
-    .oc-qnav-pop-title {
-      flex: 1;
-      min-width: 0;
-      font-size: 13px;
-      font-weight: 500;
-      line-height: 1.35;
-      color: var(--qnav-title);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .oc-qnav-bookmark-btn {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 24px;
-      height: 24px;
-      margin: -4px -4px -4px 0;
-      border: 0;
-      border-radius: 6px;
-      background: transparent;
-      color: var(--qnav-icon);
-      cursor: pointer;
-      transition: color 120ms ease, background-color 120ms ease;
-    }
-    .oc-qnav-bookmark-btn:hover {
-      color: var(--qnav-icon-hover);
-      background: rgba(128, 128, 128, 0.14);
-    }
-    .oc-qnav-bookmark-btn.is-bookmarked {
-      color: var(--qnav-tick-bookmark);
-    }
-
-    .oc-qnav-pop-body {
-      font-size: 12.5px;
-      line-height: 1.48;
-      color: var(--qnav-body);
-      display: -webkit-box;
-      -webkit-line-clamp: 3;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-      word-break: break-word;
-    }
-
-    .oc-qnav-pop-body.is-empty {
-      font-style: italic;
-      opacity: 0.65;
-    }
-
-    @keyframes oc-qnav-pulse {
-      0% { box-shadow: inset 3px 0 0 var(--qnav-tick-bookmark, #60a5fa); }
-      100% { box-shadow: inset 3px 0 0 transparent; }
-    }
-    .oc-qnav-flash {
-      animation: oc-qnav-pulse 1100ms ease-out;
-    }
-  `;
-  document.head.appendChild(style);
-
-  // --- DOM виджета ---
-  const root = document.createElement('div');
-  root.className = 'oc-qnav-root';
-  root.dataset.side = CONFIG.side;
-  root.style.display = 'none';
-
-  const rail = document.createElement('div');
-  rail.className = 'oc-qnav-rail';
-  root.appendChild(rail);
-
-  const popover = document.createElement('div');
-  popover.className = 'oc-qnav-popover';
-  popover.innerHTML = `
-    <div class="oc-qnav-pop-head">
-      <div class="oc-qnav-pop-title"></div>
-      <button type="button" class="oc-qnav-bookmark-btn" title="Закладка" aria-label="Закладка">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
-        </svg>
-      </button>
-    </div>
-    <div class="oc-qnav-pop-body"></div>
-  `;
-
-  document.body.appendChild(root);
-  document.body.appendChild(popover);
-
-  const popTitle = popover.querySelector('.oc-qnav-pop-title');
-  const popBody = popover.querySelector('.oc-qnav-pop-body');
-  const popBookmarkBtn = popover.querySelector('.oc-qnav-bookmark-btn');
-  const popBookmarkSvg = popBookmarkBtn.querySelector('svg');
-
-  // --- Состояние ---
-  let turns = [];
-  let itemButtons = [];
-  let scrollContainer = null;
-  let hoveredIndex = -1;
-  let hideTimer = null;
-  let rafScroll = 0;
-  let rescanTimer = 0;
-  let resizeObserver = null;
-
-  // --- Закладки в localStorage ---
-  const storageKey = () => `oc-qnav-bookmarks:${location.pathname}`;
-
-  const getBookmarks = () => {
-    try {
-      return new Set(JSON.parse(localStorage.getItem(storageKey()) || '[]'));
-    } catch {
-      return new Set();
-    }
-  };
-
-  const toggleBookmark = (id) => {
-    const set = getBookmarks();
-    if (set.has(id)) set.delete(id);
-    else set.add(id);
-    try {
-      localStorage.setItem(storageKey(), JSON.stringify([...set]));
-    } catch { /* ignore quota errors */ }
-    return set.has(id);
-  };
-
-  // --- Утилиты ---
-  const cleanText = (str) => (str || '').replace(/\s+/g, ' ').trim();
-
-  const makeTurnId = (el, userText, index) => {
-    const nativeId =
-      el.dataset?.messageId ||
-      el.dataset?.timelineKey ||
-      el.getAttribute('data-message-id') ||
-      el.id;
-    if (nativeId) return nativeId;
-    return `${index}:${userText.slice(0, 48)}`;
-  };
-
-  const findScrollContainer = (el) => {
-    let cur = el?.parentElement;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      const cs = getComputedStyle(cur);
-      const oy = cs.overflowY;
-      if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 20) {
-        return cur;
-      }
-      cur = cur.parentElement;
-    }
-    return null;
-  };
-
-  const syncTheme = () => {
-    const isLight = document.documentElement.dataset.colorScheme === 'light';
-    root.classList.toggle('oc-qnav-light', isLight);
-    popover.classList.toggle('oc-qnav-light', isLight);
-  };
-
-  // --- Извлечение сообщений из DOM ---
-  const extractTurns = () => {
-    const { turn: turnSel, user: userSel, assistant: assistantSel, row: rowSel } = CONFIG.selectors;
-    const result = [];
-
-    // Вариант 1: OpenCode рендерит обёртки session-turn (вопрос + ответ внутри одного блока)
-    const turnNodes = [...document.querySelectorAll(turnSel)].filter(
-      (n) => !n.closest('.oc-qnav-root') && n.offsetParent !== null
-    );
-
-    if (turnNodes.length > 0) {
-      turnNodes.forEach((node, idx) => {
-        const userEl = node.querySelector(userSel);
-        const userText = cleanText(userEl?.textContent);
-        if (!userText) return;
-
-        const assistantNodes = [...node.querySelectorAll(assistantSel)].filter(
-          (a) => !userEl || !userEl.contains(a)
-        );
-        const assistantText = cleanText(
-          assistantNodes.map((a) => a.textContent).join(' ')
-        );
-
-        result.push({
-          id: makeTurnId(node, userText, idx),
-          el: node,
-          userText,
-          assistantText
-        });
-      });
-      if (result.length > 0) return result;
-    }
-
-    // Вариант 2: Плоский список строк / таймлайн, где user-message идёт отдельным элементом
-    const userNodes = [...document.querySelectorAll(userSel)].filter(
-      (n) => !n.closest('.oc-qnav-root') && n.offsetParent !== null
-    );
-
-    // Убираем вложенные дубликаты (если сработали и родитель, и ребёнок)
-    const topUserNodes = userNodes.filter(
-      (n) => !userNodes.some((other) => other !== n && other.contains(n))
-    );
-
-    topUserNodes.forEach((uNode, idx) => {
-      const userText = cleanText(uNode.textContent);
-      if (!userText) return;
-
-      const rowEl = uNode.closest(rowSel) || uNode;
-      const nextUserNode = topUserNodes[idx + 1];
-      const nextRowEl = nextUserNode ? (nextUserNode.closest(rowSel) || nextUserNode) : null;
-
-      // Собираем текст ответа из следующих соседних блоков до следующего сообщения пользователя
-      const chunks = [];
-      let sibling = rowEl.nextElementSibling;
-      let steps = 0;
-      while (sibling && sibling !== nextRowEl && steps < 25) {
-        if (nextUserNode && sibling.contains(nextUserNode)) break;
-        const textParts = sibling.querySelectorAll(assistantSel);
-        if (textParts.length > 0) {
-          textParts.forEach((p) => {
-            const t = cleanText(p.textContent);
-            if (t) chunks.push(t);
-          });
-        } else if (!sibling.querySelector(userSel)) {
-          const t = cleanText(sibling.textContent);
-          if (t && t.length > 2) chunks.push(t);
-        }
-        sibling = sibling.nextElementSibling;
-        steps++;
-      }
-
-      result.push({
-        id: makeTurnId(rowEl, userText, idx),
-        el: rowEl,
-        userText,
-        assistantText: cleanText(chunks.join(' '))
-      });
-    });
-
-    return result;
-  };
-
-  // --- Позиционирование шкалы относительно чата ---
-  const positionRail = () => {
-    if (turns.length < CONFIG.minMessages) return;
-    const rect = scrollContainer
-      ? scrollContainer.getBoundingClientRect()
-      : { left: 0, right: window.innerWidth, width: window.innerWidth };
-
-    const margin = rect.width < 700 ? 6 : CONFIG.offsetX;
-    if (CONFIG.side === 'right') {
-      root.style.left = 'auto';
-      root.style.right = `${Math.max(6, window.innerWidth - rect.right + margin)}px`;
-    } else {
-      root.style.right = 'auto';
-      root.style.left = `${Math.max(6, rect.left + margin)}px`;
-    }
-  };
-
-  // --- Анимация «волны» (fisheye) ---
-  const updateWave = () => {
-    const bookmarks = getBookmarks();
-    itemButtons.forEach((btn, i) => {
-      const bar = btn.firstElementChild;
-      const isBookmarked = bookmarks.has(turns[i]?.id);
-      btn.classList.toggle('is-bookmarked', isBookmarked);
-      btn.classList.toggle('is-hovered', i === hoveredIndex);
-
-      if (hoveredIndex === -1) {
-        bar.style.width = `${isBookmarked ? BOOKMARK_REST_WIDTH : REST_WIDTH}px`;
-      } else {
-        const dist = Math.abs(i - hoveredIndex);
-        const w = dist < WAVE_WIDTHS.length ? WAVE_WIDTHS[dist] : WAVE_BASE;
-        bar.style.width = `${w}px`;
-      }
-    });
-  };
-
-  // --- Показ / скрытие всплывающей карточки ---
-  const showPopover = (index) => {
-    clearTimeout(hideTimer);
-    hoveredIndex = index;
-    updateWave();
-
-    const turn = turns[index];
-    const btn = itemButtons[index];
-    if (!turn || !btn) return;
-
-    const isBookmarked = getBookmarks().has(turn.id);
-    popTitle.textContent = turn.userText;
-
-    if (turn.assistantText) {
-      popBody.textContent = turn.assistantText;
-      popBody.classList.remove('is-empty');
-    } else {
-      popBody.textContent = 'Нет текстового ответа';
-      popBody.classList.add('is-empty');
-    }
-
-    popBookmarkBtn.classList.toggle('is-bookmarked', isBookmarked);
-    popBookmarkSvg.setAttribute('fill', isBookmarked ? 'currentColor' : 'none');
-
-    // Расчёт координат карточки рядом с активной риской
-    const btnRect = btn.getBoundingClientRect();
-    const railRect = rail.getBoundingClientRect();
-
-    popover.style.visibility = 'hidden';
-    popover.classList.add('is-open');
-    const popRect = popover.getBoundingClientRect();
-
-    const top = Math.min(
-      Math.max(12, btnRect.top + btnRect.height / 2 - popRect.height / 2),
-      window.innerHeight - popRect.height - 12
-    );
-
-    let left;
-    if (CONFIG.side === 'right') {
-      left = Math.max(12, railRect.left - popRect.width - 10);
-    } else {
-      left = Math.min(window.innerWidth - popRect.width - 12, railRect.right + 8);
-    }
-
-    popover.style.top = `${Math.round(top)}px`;
-    popover.style.left = `${Math.round(left)}px`;
-    popover.style.visibility = '';
-  };
-
-  const scheduleHide = () => {
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      hoveredIndex = -1;
-      popover.classList.remove('is-open');
-      updateWave();
-    }, 150);
-  };
-
-  // --- Скролл к сообщению ---
-  const scrollToTurn = (index) => {
-    const turn = turns[index];
-    if (!turn || !turn.el) return;
-
-    if (scrollContainer) {
-      const cRect = scrollContainer.getBoundingClientRect();
-      const tRect = turn.el.getBoundingClientRect();
-      const targetTop = scrollContainer.scrollTop + (tRect.top - cRect.top) - CONFIG.scrollTopMargin;
-      scrollContainer.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
-    } else {
-      turn.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-
-    turn.el.classList.remove('oc-qnav-flash');
-    void turn.el.offsetWidth;
-    turn.el.classList.add('oc-qnav-flash');
-  };
-
-  // --- Подсветка видимых сообщений ---
-  const updateActiveTicks = () => {
-    rafScroll = 0;
-    if (turns.length === 0) return;
-
-    const cRect = scrollContainer
-      ? scrollContainer.getBoundingClientRect()
-      : { top: 0, bottom: window.innerHeight };
-
-    const pad = 24;
-    let anyVisible = false;
-    let closestIdx = 0;
-    let closestDist = Infinity;
-
-    turns.forEach((turn, i) => {
-      const r = turn.el.getBoundingClientRect();
-      const visible = r.bottom > cRect.top + pad && r.top < cRect.bottom - pad;
-      itemButtons[i]?.classList.toggle('is-active', visible);
-      if (visible) anyVisible = true;
-
-      const dist = Math.abs(r.top - cRect.top);
-      if (dist < closestDist) {
-        closestDist = dist;
-        closestIdx = i;
-      }
-    });
-
-    if (!anyVisible && itemButtons[closestIdx]) {
-      itemButtons[closestIdx].classList.add('is-active');
-    }
-  };
-
-  const onScroll = () => {
-    if (!rafScroll) rafScroll = requestAnimationFrame(updateActiveTicks);
-  };
-
-  // --- Рендер шкалы ---
-  const attachScrollContainer = (newContainer) => {
-    if (scrollContainer === newContainer) return;
-    if (scrollContainer) {
-      scrollContainer.removeEventListener('scroll', onScroll);
-      if (resizeObserver) resizeObserver.disconnect();
-    }
-    scrollContainer = newContainer;
-    if (scrollContainer) {
-      scrollContainer.addEventListener('scroll', onScroll, { passive: true });
-      resizeObserver = new ResizeObserver(positionRail);
-      resizeObserver.observe(scrollContainer);
-    }
-  };
-
-  const renderRail = () => {
-    const newTurns = extractTurns();
-    const signature = newTurns.map((t) => `${t.id}:${t.userText.length}:${t.assistantText.length}`).join('|');
-    const prevSignature = turns.map((t) => `${t.id}:${t.userText.length}:${t.assistantText.length}`).join('|');
-
-    if (signature === prevSignature) {
-      positionRail();
+  const boot = () => {
+    if (!isOpenCodePage()) {
+      // Не OpenCode — возвращаем нативный fetch и полностью выходим
+      window.fetch = nativeFetch;
       return;
     }
 
-    turns = newTurns;
+    // --- Стили ---
+    const style = document.createElement('style');
+    style.id = 'oc-qnav-styles';
+    style.textContent = `
+      .oc-qnav-root {
+        --qnav-tick: rgba(255, 255, 255, 0.22);
+        --qnav-tick-active: rgba(255, 255, 255, 0.78);
+        --qnav-tick-hover: #ffffff;
+        --qnav-tick-bookmark: #60a5fa;
+        --qnav-card-bg: rgba(24, 27, 35, 0.93);
+        --qnav-card-border: rgba(255, 255, 255, 0.1);
+        --qnav-card-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.28);
+        --qnav-title: rgba(244, 246, 250, 0.96);
+        --qnav-body: rgba(168, 177, 194, 0.84);
+        --qnav-icon: rgba(168, 177, 194, 0.72);
+        --qnav-icon-hover: #ffffff;
 
-    if (turns.length < CONFIG.minMessages) {
-      root.style.display = 'none';
-      popover.classList.remove('is-open');
-      hoveredIndex = -1;
-      return;
-    }
+        position: fixed;
+        top: 50%;
+        transform: translateY(-50%);
+        z-index: 9999;
+        pointer-events: none;
+        user-select: none;
+        font-family: var(--font-family-text, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      }
 
-    attachScrollContainer(findScrollContainer(turns[0].el));
+      .oc-qnav-root.oc-qnav-light,
+      .oc-qnav-popover.oc-qnav-light {
+        --qnav-tick: rgba(15, 23, 42, 0.2);
+        --qnav-tick-active: rgba(15, 23, 42, 0.72);
+        --qnav-tick-hover: #0f172a;
+        --qnav-tick-bookmark: #2563eb;
+        --qnav-card-bg: rgba(255, 255, 255, 0.95);
+        --qnav-card-border: rgba(15, 23, 42, 0.1);
+        --qnav-card-shadow: 0 12px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+        --qnav-title: rgba(15, 23, 42, 0.95);
+        --qnav-body: rgba(71, 85, 105, 0.88);
+        --qnav-icon: rgba(100, 116, 139, 0.78);
+        --qnav-icon-hover: #0f172a;
+      }
 
-    // Компактный шаг, если сообщений много
-    const pitch = turns.length > 35 ? 8 : turns.length > 20 ? 10 : 13;
-    rail.style.setProperty('--qnav-pitch', `${pitch}px`);
+      .oc-qnav-rail {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        max-height: 66vh;
+        overflow-y: auto;
+        scrollbar-width: none;
+        padding: 8px 10px 8px 4px;
+        pointer-events: auto;
+      }
+      .oc-qnav-rail::-webkit-scrollbar { display: none; }
 
-    rail.innerHTML = '';
-    const frag = document.createDocumentFragment();
-    itemButtons = turns.map((_, i) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'oc-qnav-item';
-      btn.setAttribute('aria-label', `Сообщение ${i + 1}`);
+      .oc-qnav-root[data-side="right"] .oc-qnav-rail {
+        align-items: flex-end;
+        padding: 8px 4px 8px 10px;
+      }
 
-      const bar = document.createElement('span');
-      bar.className = 'oc-qnav-bar';
-      btn.appendChild(bar);
+      .oc-qnav-item {
+        display: flex;
+        align-items: center;
+        height: var(--qnav-pitch, 13px);
+        width: 32px;
+        cursor: pointer;
+        background: transparent;
+        border: 0;
+        padding: 0;
+        outline: none;
+      }
+      .oc-qnav-root[data-side="right"] .oc-qnav-item {
+        justify-content: flex-end;
+      }
 
-      btn.addEventListener('mouseenter', () => showPopover(i));
-      btn.addEventListener('click', () => scrollToTurn(i));
+      .oc-qnav-bar {
+        display: block;
+        height: 2.5px;
+        width: 12px;
+        border-radius: 999px;
+        background: var(--qnav-tick);
+        transition:
+          width 150ms cubic-bezier(0.22, 1, 0.36, 1),
+          background-color 140ms ease,
+          opacity 140ms ease;
+      }
 
-      frag.appendChild(btn);
-      return btn;
-    });
+      .oc-qnav-item.is-active .oc-qnav-bar {
+        background: var(--qnav-tick-active);
+      }
 
-    rail.appendChild(frag);
-    root.style.display = 'block';
-    positionRail();
-    updateWave();
-    updateActiveTicks();
-  };
+      .oc-qnav-item.is-bookmarked .oc-qnav-bar {
+        background: var(--qnav-tick-bookmark);
+      }
 
-  const scheduleRescan = (delay = 220) => {
-    clearTimeout(rescanTimer);
-    rescanTimer = setTimeout(renderRail, delay);
-  };
+      .oc-qnav-item.is-hovered .oc-qnav-bar {
+        background: var(--qnav-tick-hover);
+      }
 
-  // --- События ---
-  rail.addEventListener('mouseleave', scheduleHide);
-  popover.addEventListener('mouseenter', () => clearTimeout(hideTimer));
-  popover.addEventListener('mouseleave', scheduleHide);
+      @keyframes oc-qnav-seek-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.3; }
+      }
+      .oc-qnav-item.is-seeking .oc-qnav-bar {
+        background: var(--qnav-tick-bookmark);
+        animation: oc-qnav-seek-pulse 520ms ease-in-out infinite;
+      }
 
-  popover.addEventListener('click', () => {
-    if (hoveredIndex >= 0) scrollToTurn(hoveredIndex);
-  });
+      .oc-qnav-popover {
+        position: fixed;
+        z-index: 10000;
+        width: 336px;
+        max-width: calc(100vw - 68px);
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: var(--qnav-card-bg);
+        border: 1px solid var(--qnav-card-border);
+        box-shadow: var(--qnav-card-shadow);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        pointer-events: auto;
+        cursor: pointer;
+        opacity: 0;
+        transform: translateX(-4px) scale(0.985);
+        transition: opacity 130ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+        visibility: hidden;
+        font-family: var(--font-family-text, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      }
 
-  popBookmarkBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (hoveredIndex < 0 || !turns[hoveredIndex]) return;
-    const isNowBookmarked = toggleBookmark(turns[hoveredIndex].id);
-    popBookmarkBtn.classList.toggle('is-bookmarked', isNowBookmarked);
-    popBookmarkSvg.setAttribute('fill', isNowBookmarked ? 'currentColor' : 'none');
-    updateWave();
-  });
+      .oc-qnav-popover.is-open {
+        opacity: 1;
+        transform: translateX(0) scale(1);
+        visibility: visible;
+      }
 
-  window.addEventListener('resize', positionRail, { passive: true });
-  window.addEventListener('scroll', onScroll, { passive: true });
+      .oc-qnav-pop-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 6px;
+      }
 
-  // Горячие клавиши Alt + Up / Down
-  if (CONFIG.enableHotkeys) {
-    window.addEventListener('keydown', (e) => {
-      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-      if (turns.length === 0) return;
+      .oc-qnav-pop-title {
+        flex: 1;
+        min-width: 0;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.35;
+        color: var(--qnav-title);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
 
-      const activeIdx = itemButtons.findIndex((b) => b.classList.contains('is-active'));
-      const current = activeIdx === -1 ? 0 : activeIdx;
-      const next = e.key === 'ArrowDown'
-        ? Math.min(turns.length - 1, current + 1)
-        : Math.max(0, current - 1);
+      .oc-qnav-bookmark-btn {
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        margin: -4px -4px -4px 0;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--qnav-icon);
+        cursor: pointer;
+        transition: color 120ms ease, background-color 120ms ease;
+      }
+      .oc-qnav-bookmark-btn:hover {
+        color: var(--qnav-icon-hover);
+        background: rgba(128, 128, 128, 0.14);
+      }
+      .oc-qnav-bookmark-btn.is-bookmarked {
+        color: var(--qnav-tick-bookmark);
+      }
 
-      e.preventDefault();
-      scrollToTurn(next);
-    });
-  }
+      .oc-qnav-pop-body {
+        font-size: 12.5px;
+        line-height: 1.48;
+        color: var(--qnav-body);
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        word-break: break-word;
+      }
 
-  // Наблюдение за изменениями DOM и темой
-  const appRoot = document.getElementById('root') || document.body;
-  new MutationObserver(() => scheduleRescan(240)).observe(appRoot, {
-    childList: true,
-    subtree: true
-  });
+      .oc-qnav-pop-body.is-empty {
+        font-style: italic;
+        opacity: 0.6;
+      }
+    `;
+    document.head.appendChild(style);
 
-  new MutationObserver(syncTheme).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['data-color-scheme', 'data-theme']
-  });
+    // --- DOM виджета ---
+    const root = document.createElement('div');
+    root.className = 'oc-qnav-root';
+    root.dataset.side = CONFIG.side;
+    root.style.display = 'none';
 
-  // Отслеживание SPA-навигации (смена сессий)
-  const wrapHistory = (method) => {
-    const orig = history[method];
-    history[method] = function (...args) {
-      const res = orig.apply(this, args);
-      hoveredIndex = -1;
-      popover.classList.remove('is-open');
-      scheduleRescan(150);
-      return res;
+    const rail = document.createElement('div');
+    rail.className = 'oc-qnav-rail';
+    root.appendChild(rail);
+
+    const popover = document.createElement('div');
+    popover.className = 'oc-qnav-popover';
+    popover.innerHTML = `
+      <div class="oc-qnav-pop-head">
+        <div class="oc-qnav-pop-title"></div>
+        <button type="button" class="oc-qnav-bookmark-btn" title="Закладка" aria-label="Закладка">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="oc-qnav-pop-body"></div>
+    `;
+
+    document.body.appendChild(root);
+    document.body.appendChild(popover);
+
+    const popTitle = popover.querySelector('.oc-qnav-pop-title');
+    const popBody = popover.querySelector('.oc-qnav-pop-body');
+    const popBookmarkBtn = popover.querySelector('.oc-qnav-bookmark-btn');
+    const popBookmarkSvg = popBookmarkBtn.querySelector('svg');
+
+    // --- Состояние UI ---
+    let currentSessionId = getSessionId();
+    let orderedTurns = [];
+    let itemButtons = [];
+    let viewport = null;
+    let hoveredIndex = -1;
+    let seekingId = null;
+    let seekAbort = null;
+    let hideTimer = 0;
+    let rescanTimer = 0;
+    let rafScroll = 0;
+    let resizeObserver = null;
+    const hydratedSessions = new Set();
+
+    // --- Закладки ---
+    const getBookmarks = () => {
+      const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
+      return new Set(Array.isArray(all[currentSessionId]) ? all[currentSessionId] : []);
     };
-  };
-  wrapHistory('pushState');
-  wrapHistory('replaceState');
-  window.addEventListener('popstate', () => scheduleRescan(150));
 
-  syncTheme();
-  scheduleRescan(300);
+    const toggleBookmark = (msgId) => {
+      const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
+      const set = new Set(Array.isArray(all[currentSessionId]) ? all[currentSessionId] : []);
+      if (set.has(msgId)) set.delete(msgId);
+      else set.add(msgId);
+      all[currentSessionId] = [...set];
+      writeJsonStorage(STORAGE_BOOKMARKS_KEY, all);
+      return set.has(msgId);
+    };
+
+    // --- Поиск виртуального вьюпорта OpenCode ---
+    const findViewport = () => {
+      const el =
+        document.querySelector('[data-slot="session-timeline-scroll"] .scroll-view__viewport[data-scrollable]') ||
+        document.querySelector('[data-slot="session-timeline-scroll"] [data-scrollable]');
+      if (!el || el.offsetParent === null) return null;
+      const r = el.getBoundingClientRect();
+      return r.height > 40 && r.width > 80 ? el : null;
+    };
+
+    const getVirtualRows = () => {
+      const container = document.querySelector('[data-timeline-virtual-content]');
+      if (!container) return [];
+      const rows = [];
+      const wrappers = container.querySelectorAll('[data-timeline-key]');
+
+      for (const wrapper of wrappers) {
+        const key = wrapper.dataset.timelineKey || '';
+        const msgEl = wrapper.querySelector('[data-message-id]');
+        if (!msgEl) continue;
+
+        const msgId = msgEl.dataset.messageId;
+        const rowType = msgEl.dataset.timelineRow || '';
+        const indexEl = wrapper.querySelector('[data-index]');
+        const rowIndex = indexEl ? Number(indexEl.dataset.index) : null;
+        const top = parseFloat(wrapper.style.top);
+
+        const isIgnored =
+          rowType === 'TurnGap' ||
+          rowType === 'Notice' ||
+          rowType === 'bottom-spacer' ||
+          key.startsWith('turn-gap:') ||
+          key.startsWith('notice:');
+
+        const isAssistant =
+          rowType === 'AssistantPart' ||
+          key.startsWith('assistant-part:') ||
+          Boolean(msgEl.querySelector('[data-slot="session-turn-assistant-content"]'));
+
+        const isUser = !isIgnored && !isAssistant;
+
+        rows.push({
+          wrapper,
+          msgEl,
+          msgId,
+          key,
+          rowType,
+          rowIndex: Number.isFinite(rowIndex) ? rowIndex : null,
+          top: Number.isFinite(top) ? top : wrapper.offsetTop,
+          isUser,
+          isAssistant,
+          isIgnored
+        });
+      }
+
+      return rows;
+    };
+
+    // Аккуратное извлечение текста промпта без бейджей модели/статуса
+    const extractUserTextFromRow = (msgEl) => {
+      const direct =
+        msgEl.querySelector('[data-slot="user-message-text"]') ||
+        msgEl.querySelector('[data-slot="user-message-content"]') ||
+        msgEl.querySelector('[data-slot="text-part-body"]');
+
+      if (direct) {
+        const t = cleanText(direct.textContent, CONFIG.userPreviewLimit);
+        if (t) return t;
+      }
+
+      const container =
+        msgEl.querySelector('[data-component="user-message"]') ||
+        msgEl.querySelector('[data-slot="session-turn-message-container"]') ||
+        msgEl;
+
+      const clone = container.cloneNode(true);
+      clone.querySelectorAll(
+        'button, svg, [data-slot*="meta"], [data-slot*="badge"], [data-slot*="status"], [data-slot*="footer"], [data-slot*="header"], [data-slot*="action"], [data-slot*="copy"]'
+      ).forEach((n) => n.remove());
+
+      return cleanText(clone.textContent, CONFIG.userPreviewLimit);
+    };
+
+    const extractAssistantTextFromRow = (msgEl) => {
+      const body = msgEl.querySelector('[data-slot="text-part-body"]');
+      if (!body) return '';
+      return cleanText(body.textContent, CONFIG.assistantPreviewLimit);
+    };
+
+    // --- Сканирование текущего DOM и обновление кэша ---
+    const scanMountedDom = () => {
+      const rows = getVirtualRows();
+      let changed = false;
+
+      for (const row of rows) {
+        if (row.isUser) {
+          const userText = extractUserTextFromRow(row.msgEl);
+          if (upsertTurn(currentSessionId, row.msgId, {
+            rowIndex: row.rowIndex,
+            top: row.top,
+            userText: userText || undefined
+          })) {
+            changed = true;
+          }
+        } else if (row.isAssistant) {
+          const assistantText = extractAssistantTextFromRow(row.msgEl);
+          const existing = getSessionMap(currentSessionId).get(row.msgId);
+          // Обновляем превью ответа у уже известного хода (или создаём при наличии текста)
+          if (existing) {
+            if (assistantText && upsertTurn(currentSessionId, row.msgId, { assistantText })) {
+              changed = true;
+            }
+          }
+        }
+      }
+
+      return changed;
+    };
+
+    // --- Однократная мягкая догрузка истории из локального API (если fetch пропустили) ---
+    const tryHydrateFromApi = (sessionId) => {
+      if (!sessionId || !sessionId.startsWith('ses_') || hydratedSessions.has(sessionId)) return;
+      hydratedSessions.add(sessionId);
+
+      const origin = lastApiMeta.origin || decodeServerOrigin();
+      const url = new URL(`/session/${encodeURIComponent(sessionId)}/message`, origin);
+      if (lastApiMeta.directory) url.searchParams.set('directory', lastApiMeta.directory);
+
+      const headers = {};
+      if (lastApiMeta.directory) headers['x-opencode-directory'] = lastApiMeta.directory;
+
+      nativeFetch(url.href, { credentials: 'include', headers })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data) ingestApiMessages(sessionId, data);
+        })
+        .catch(() => { /* silently ignore */ });
+    };
+
+    // --- Сортировка ходов в хронологическом порядке ---
+    const getOrderedTurns = () => {
+      const map = getSessionMap(currentSessionId);
+      const list = [...map.values()].filter((t) => t.userText || t.fromApi);
+      list.sort((a, b) => {
+        if (a.apiIndex != null && b.apiIndex != null) return a.apiIndex - b.apiIndex;
+        if (a.rowIndex != null && b.rowIndex != null) return a.rowIndex - b.rowIndex;
+        if (a.top != null && b.top != null) return a.top - b.top;
+        return a.id.localeCompare(b.id);
+      });
+      return list;
+    };
+
+    // --- Тема и позиционирование ---
+    const syncTheme = () => {
+      const isLight = document.documentElement.dataset.colorScheme === 'light';
+      root.classList.toggle('oc-qnav-light', isLight);
+      popover.classList.toggle('oc-qnav-light', isLight);
+    };
+
+    const positionRail = () => {
+      if (!viewport || orderedTurns.length < CONFIG.minMessages) return;
+      const rect = viewport.getBoundingClientRect();
+      if (CONFIG.side === 'right') {
+        root.style.left = 'auto';
+        root.style.right = `${Math.max(4, window.innerWidth - rect.right + CONFIG.offsetX)}px`;
+      } else {
+        root.style.right = 'auto';
+        root.style.left = `${Math.max(4, rect.left + CONFIG.offsetX)}px`;
+      }
+    };
+
+    // --- Волна и подсветка ---
+    const updateWave = () => {
+      const bookmarks = getBookmarks();
+      itemButtons.forEach((btn, i) => {
+        const turn = orderedTurns[i];
+        const bar = btn.firstElementChild;
+        const isBookmarked = turn ? bookmarks.has(turn.id) : false;
+        const isSeeking = turn && turn.id === seekingId;
+
+        btn.classList.toggle('is-bookmarked', isBookmarked);
+        btn.classList.toggle('is-hovered', i === hoveredIndex);
+        btn.classList.toggle('is-seeking', Boolean(isSeeking));
+
+        if (hoveredIndex === -1) {
+          bar.style.width = `${isBookmarked ? BOOKMARK_REST_WIDTH : REST_WIDTH}px`;
+        } else {
+          const dist = Math.abs(i - hoveredIndex);
+          bar.style.width = `${dist < WAVE_WIDTHS.length ? WAVE_WIDTHS[dist] : WAVE_BASE}px`;
+        }
+      });
+    };
+
+    const updateActiveTicks = () => {
+      rafScroll = 0;
+      if (!viewport || orderedTurns.length === 0) return;
+
+      const vRect = viewport.getBoundingClientRect();
+      const pad = 20;
+      const visibleIds = new Set();
+      let closestId = null;
+      let closestDist = Infinity;
+
+      const rows = getVirtualRows();
+      for (const row of rows) {
+        if (row.isIgnored) continue;
+        const r = row.wrapper.getBoundingClientRect();
+        const visible = r.bottom > vRect.top + pad && r.top < vRect.bottom - pad;
+        if (visible) visibleIds.add(row.msgId);
+
+        const dist = Math.abs(r.top - vRect.top);
+        if (dist < closestDist) {
+          closestDist = dist;
+          closestId = row.msgId;
+        }
+      }
+
+      if (visibleIds.size === 0 && closestId) {
+        visibleIds.add(closestId);
+      }
+
+      itemButtons.forEach((btn, i) => {
+        const turn = orderedTurns[i];
+        btn.classList.toggle('is-active', Boolean(turn && visibleIds.has(turn.id)));
+      });
+    };
+
+    const onViewportScroll = () => {
+      if (!rafScroll) rafScroll = requestAnimationFrame(() => {
+        scanMountedDom();
+        updateActiveTicks();
+      });
+    };
+
+    // --- Поповер ---
+    const showPopover = (index) => {
+      clearTimeout(hideTimer);
+      hoveredIndex = index;
+      updateWave();
+
+      const turn = orderedTurns[index];
+      const btn = itemButtons[index];
+      if (!turn || !btn) return;
+
+      const isBookmarked = getBookmarks().has(turn.id);
+      popTitle.textContent = turn.userText || `Сообщение #${index + 1}`;
+
+      if (turn.assistantText) {
+        popBody.textContent = turn.assistantText;
+        popBody.classList.remove('is-empty');
+      } else {
+        popBody.textContent = 'Ответ ещё не загружен в превью';
+        popBody.classList.add('is-empty');
+      }
+
+      popBookmarkBtn.classList.toggle('is-bookmarked', isBookmarked);
+      popBookmarkSvg.setAttribute('fill', isBookmarked ? 'currentColor' : 'none');
+
+      const btnRect = btn.getBoundingClientRect();
+      const railRect = rail.getBoundingClientRect();
+
+      popover.style.visibility = 'hidden';
+      popover.classList.add('is-open');
+      const popRect = popover.getBoundingClientRect();
+
+      const top = Math.min(
+        Math.max(12, btnRect.top + btnRect.height / 2 - popRect.height / 2),
+        window.innerHeight - popRect.height - 12
+      );
+
+      const left = CONFIG.side === 'right'
+        ? Math.max(12, railRect.left - popRect.width - 10)
+        : Math.min(window.innerWidth - popRect.width - 12, railRect.right + 8);
+
+      popover.style.top = `${Math.round(top)}px`;
+      popover.style.left = `${Math.round(left)}px`;
+      popover.style.visibility = '';
+    };
+
+    const scheduleHide = () => {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        hoveredIndex = -1;
+        popover.classList.remove('is-open');
+        updateWave();
+      }, 150);
+    };
+
+    // --- Безопасная анимация найденного сообщения (без правки классов DOM) ---
+    const flashElement = (el) => {
+      if (!el || typeof el.animate !== 'function') return;
+      const target = el.querySelector('[data-slot="session-turn-message-container"]') || el;
+      const isLight = document.documentElement.dataset.colorScheme === 'light';
+      const tint = isLight ? 'rgba(37, 99, 235, 0.14)' : 'rgba(96, 165, 250, 0.16)';
+      try {
+        target.animate(
+          [
+            { backgroundColor: tint, borderRadius: '8px' },
+            { backgroundColor: 'transparent', borderRadius: '8px' }
+          ],
+          { duration: 950, easing: 'ease-out' }
+        );
+      } catch { /* ignore */ }
+    };
+
+    // --- Ожидание отрисовки виртуального окна ---
+    const waitForVirtualRender = (ms = 80) =>
+      new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (obs) obs.disconnect();
+          requestAnimationFrame(() => resolve());
+        };
+        const timer = setTimeout(finish, ms);
+        const container = document.querySelector('[data-timeline-virtual-content]');
+        const obs = container ? new MutationObserver(finish) : null;
+        if (obs) obs.observe(container, { childList: true, subtree: true });
+      });
+
+    const cancelActiveSeek = () => {
+      if (seekAbort) {
+        seekAbort();
+        seekAbort = null;
+      }
+      if (seekingId !== null) {
+        seekingId = null;
+        updateWave();
+      }
+    };
+
+    // --- Умная прокрутка к сообщению (работает с виртуализацией) ---
+    const scrollToTurn = async (index) => {
+      const turn = orderedTurns[index];
+      const vp = findViewport();
+      if (!turn || !vp) return;
+
+      cancelActiveSeek();
+
+      const targetId = turn.id;
+      const indexById = new Map(orderedTurns.map((t, idx) => [t.id, idx]));
+      let aborted = false;
+
+      const onUserInterrupt = () => {
+        aborted = true;
+        cleanup();
+      };
+
+      const onKeyInterrupt = (e) => {
+        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key) && !e.altKey) {
+          onUserInterrupt();
+        }
+      };
+
+      const cleanup = () => {
+        vp.removeEventListener('wheel', onUserInterrupt);
+        vp.removeEventListener('pointerdown', onUserInterrupt);
+        vp.removeEventListener('touchstart', onUserInterrupt);
+        window.removeEventListener('keydown', onKeyInterrupt);
+        if (seekingId === targetId) {
+          seekingId = null;
+          updateWave();
+        }
+        if (seekAbort === onUserInterrupt) seekAbort = null;
+      };
+
+      seekAbort = onUserInterrupt;
+      vp.addEventListener('wheel', onUserInterrupt, { passive: true });
+      vp.addEventListener('pointerdown', onUserInterrupt, { passive: true });
+      vp.addEventListener('touchstart', onUserInterrupt, { passive: true });
+      window.addEventListener('keydown', onKeyInterrupt, { passive: true });
+
+      const findTargetRows = () => {
+        const rows = getVirtualRows();
+        const userRow = rows.find((r) => r.msgId === targetId && r.isUser) || null;
+        const anyRow = rows
+          .filter((r) => r.msgId === targetId && !r.isIgnored)
+          .sort((a, b) => a.top - b.top)[0] || null;
+        return { rows, userRow, anyRow };
+      };
+
+      // Быстрый путь: сообщение уже смонтировано в DOM
+      const initial = findTargetRows();
+      if (initial.userRow) {
+        const dest = Math.max(0, initial.userRow.top - CONFIG.scrollTopMargin);
+        vp.scrollTo({ top: dest, behavior: 'smooth' });
+        flashElement(initial.userRow.msgEl);
+        cleanup();
+        return;
+      }
+
+      seekingId = targetId;
+      updateWave();
+
+      const getMaxScroll = () => Math.max(0, vp.scrollHeight - vp.clientHeight);
+      const clampScroll = (y) => Math.max(0, Math.min(getMaxScroll(), Math.round(y)));
+
+      // Первая оценка позиции: кэшированный top -> интерполяция по соседям -> доля от высоты
+      let guessY;
+      if (turn.top != null) {
+        guessY = turn.top - CONFIG.scrollTopMargin;
+      } else {
+        let prevKnown = null;
+        let nextKnown = null;
+        for (let i = index - 1; i >= 0; i--) {
+          if (orderedTurns[i].top != null) { prevKnown = { i, top: orderedTurns[i].top }; break; }
+        }
+        for (let i = index + 1; i < orderedTurns.length; i++) {
+          if (orderedTurns[i].top != null) { nextKnown = { i, top: orderedTurns[i].top }; break; }
+        }
+        if (prevKnown && nextKnown) {
+          const frac = (index - prevKnown.i) / (nextKnown.i - prevKnown.i);
+          guessY = prevKnown.top + frac * (nextKnown.top - prevKnown.top) - CONFIG.scrollTopMargin;
+        } else {
+          const ratio = orderedTurns.length > 1 ? index / orderedTurns.length : 0;
+          guessY = ratio * getMaxScroll();
+        }
+      }
+
+      let lowY = 0;
+      let highY = getMaxScroll();
+      let highLocked = false;
+      let nextY = clampScroll(guessY);
+
+      const compareOrder = (msgId) => {
+        const knownIdx = indexById.get(msgId);
+        if (knownIdx != null) return index - knownIdx;
+        // ID сообщений OpenCode лексикографически упорядочены по времени
+        return targetId.localeCompare(msgId);
+      };
+
+      for (let step = 0; step < CONFIG.maxSeekSteps && !aborted; step++) {
+        vp.scrollTop = nextY;
+        await waitForVirtualRender(85);
+        if (aborted) break;
+
+        scanMountedDom();
+        const { rows, userRow, anyRow } = findTargetRows();
+
+        if (userRow) {
+          // Нашли! Ставим точно на начало промпта и один раз перепроверяем после доотрисовки
+          vp.scrollTop = clampScroll(userRow.top - CONFIG.scrollTopMargin);
+          await waitForVirtualRender(90);
+          if (!aborted) {
+            const verify = findTargetRows().userRow;
+            if (verify && Math.abs(vp.scrollTop - (verify.top - CONFIG.scrollTopMargin)) > 16) {
+              vp.scrollTop = clampScroll(verify.top - CONFIG.scrollTopMargin);
+            }
+            flashElement((verify || userRow).msgEl);
+          }
+          break;
+        }
+
+        const maxScroll = getMaxScroll();
+        if (!highLocked) highY = maxScroll;
+        else highY = Math.min(highY, maxScroll);
+
+        // Попали на ответ нужного хода — сам промпт строго выше
+        if (anyRow) {
+          highLocked = true;
+          highY = Math.min(highY, anyRow.top);
+          if (vp.scrollTop <= 0) break;
+          const jumpUp = Math.max(vp.clientHeight * 0.8, 420);
+          nextY = clampScroll(vp.scrollTop - jumpUp);
+          continue;
+        }
+
+        // Определяем, выше мы цели или ниже, по видимым в DOM строкам
+        const activeRows = rows.filter((r) => !r.isIgnored);
+        if (activeRows.length === 0) break;
+
+        activeRows.sort((a, b) => a.top - b.top);
+        const firstCmp = compareOrder(activeRows[0].msgId);
+        const lastCmp = compareOrder(activeRows[activeRows.length - 1].msgId);
+
+        if (firstCmp < 0) {
+          // Цель ВЫШЕ текущего окна
+          highLocked = true;
+          highY = Math.min(highY, vp.scrollTop);
+          if (vp.scrollTop <= 0) break;
+          const mid = Math.floor((lowY + highY) / 2);
+          nextY = mid >= vp.scrollTop - 40
+            ? clampScroll(vp.scrollTop - Math.max(vp.clientHeight * 0.75, 360))
+            : clampScroll(mid);
+        } else if (lastCmp > 0) {
+          // Цель НИЖЕ текущего окна
+          lowY = Math.max(lowY, vp.scrollTop);
+          if (vp.scrollTop >= maxScroll - 2) break;
+          const mid = Math.ceil((lowY + highY) / 2);
+          nextY = mid <= vp.scrollTop + 40
+            ? clampScroll(vp.scrollTop + Math.max(vp.clientHeight * 0.75, 360))
+            : clampScroll(mid);
+        } else {
+          // Цель между верхним и нижним видимым сообщением — ждём дорендер и выходим
+          await waitForVirtualRender(110);
+          const retry = findTargetRows().userRow;
+          if (retry && !aborted) {
+            vp.scrollTop = clampScroll(retry.top - CONFIG.scrollTopMargin);
+            flashElement(retry.msgEl);
+          }
+          break;
+        }
+      }
+
+      cleanup();
+      updateActiveTicks();
+    };
+
+    // --- Подписка на вьюпорт и рендер шкалы ---
+    const attachViewport = (newVp) => {
+      if (viewport === newVp) return;
+      if (viewport) {
+        viewport.removeEventListener('scroll', onViewportScroll);
+        if (resizeObserver) resizeObserver.disconnect();
+      }
+      viewport = newVp;
+      if (viewport) {
+        viewport.addEventListener('scroll', onViewportScroll, { passive: true });
+        resizeObserver = new ResizeObserver(positionRail);
+        resizeObserver.observe(viewport);
+      }
+    };
+
+    let lastRenderedSig = '';
+
+    const renderRail = () => {
+      const sid = getSessionId();
+      if (sid !== currentSessionId) {
+        cancelActiveSeek();
+        currentSessionId = sid;
+        hoveredIndex = -1;
+        popover.classList.remove('is-open');
+        lastRenderedSig = '';
+      }
+
+      const vp = findViewport();
+      attachViewport(vp);
+
+      if (!vp) {
+        root.style.display = 'none';
+        popover.classList.remove('is-open');
+        return;
+      }
+
+      scanMountedDom();
+      tryHydrateFromApi(currentSessionId);
+
+      orderedTurns = getOrderedTurns();
+      if (orderedTurns.length < CONFIG.minMessages) {
+        root.style.display = 'none';
+        popover.classList.remove('is-open');
+        hoveredIndex = -1;
+        lastRenderedSig = '';
+        return;
+      }
+
+      const sig = `${currentSessionId}#${orderedTurns.map((t) => `${t.id}:${t.userText.length}`).join('|')}`;
+      if (sig === lastRenderedSig) {
+        root.style.display = 'block';
+        positionRail();
+        updateActiveTicks();
+        return;
+      }
+      lastRenderedSig = sig;
+
+      const pitch = orderedTurns.length > 35 ? 8 : orderedTurns.length > 20 ? 10 : 13;
+      rail.style.setProperty('--qnav-pitch', `${pitch}px`);
+
+      rail.innerHTML = '';
+      const frag = document.createDocumentFragment();
+      itemButtons = orderedTurns.map((_, i) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'oc-qnav-item';
+        btn.setAttribute('aria-label', `Сообщение ${i + 1}`);
+
+        const bar = document.createElement('span');
+        bar.className = 'oc-qnav-bar';
+        btn.appendChild(bar);
+
+        btn.addEventListener('mouseenter', () => showPopover(i));
+        btn.addEventListener('click', () => scrollToTurn(i));
+
+        frag.appendChild(btn);
+        return btn;
+      });
+
+      rail.appendChild(frag);
+      root.style.display = 'block';
+      positionRail();
+      updateWave();
+      updateActiveTicks();
+    };
+
+    const scheduleRescan = (delay = 180) => {
+      clearTimeout(rescanTimer);
+      rescanTimer = setTimeout(renderRail, delay);
+    };
+
+    onDataUpdated = () => scheduleRescan(60);
+
+    // --- События виджета ---
+    rail.addEventListener('mouseleave', scheduleHide);
+    popover.addEventListener('mouseenter', () => clearTimeout(hideTimer));
+    popover.addEventListener('mouseleave', scheduleHide);
+
+    popover.addEventListener('click', () => {
+      if (hoveredIndex >= 0) scrollToTurn(hoveredIndex);
+    });
+
+    popBookmarkBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (hoveredIndex < 0 || !orderedTurns[hoveredIndex]) return;
+      const isNow = toggleBookmark(orderedTurns[hoveredIndex].id);
+      popBookmarkBtn.classList.toggle('is-bookmarked', isNow);
+      popBookmarkSvg.setAttribute('fill', isNow ? 'currentColor' : 'none');
+      updateWave();
+    });
+
+    window.addEventListener('resize', positionRail, { passive: true });
+
+    if (CONFIG.enableHotkeys) {
+      window.addEventListener('keydown', (e) => {
+        if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+        if (orderedTurns.length === 0) return;
+
+        const activeIdx = itemButtons.findIndex((b) => b.classList.contains('is-active'));
+        const cur = activeIdx === -1 ? 0 : activeIdx;
+        const next = e.key === 'ArrowDown'
+          ? Math.min(orderedTurns.length - 1, cur + 1)
+          : Math.max(0, cur - 1);
+
+        e.preventDefault();
+        scrollToTurn(next);
+      });
+    }
+
+    // --- Наблюдение за DOM, темой и SPA-переходами ---
+    const appRoot = document.getElementById('root') || document.body;
+    new MutationObserver(() => scheduleRescan(220)).observe(appRoot, {
+      childList: true,
+      subtree: true
+    });
+
+    new MutationObserver(syncTheme).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-color-scheme', 'data-theme']
+    });
+
+    const wrapHistory = (method) => {
+      const orig = history[method];
+      history[method] = function (...args) {
+        const res = orig.apply(this, args);
+        scheduleRescan(120);
+        return res;
+      };
+    };
+    wrapHistory('pushState');
+    wrapHistory('replaceState');
+    window.addEventListener('popstate', () => scheduleRescan(120));
+
+    syncTheme();
+    scheduleRescan(250);
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
 })();
