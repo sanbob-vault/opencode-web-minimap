@@ -3,6 +3,10 @@
 // @namespace    http://tampermonkey.net/
 // @version      2.1.0
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
+// @author       sanbob-vault
+// @license      MIT
+// @homepageURL  https://github.com/sanbob-vault/opencode-web-minimap
+// @supportURL   https://github.com/sanbob-vault/opencode-web-minimap/issues
 // @downloadURL  https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
 // @updateURL    https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
 // @match        http://localhost:*/*
