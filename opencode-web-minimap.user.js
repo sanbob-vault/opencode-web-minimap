@@ -20,11 +20,8 @@
     offsetX: 4,              // отступ от края чата (4px аккуратно ложится в левый gutter)
     minMessages: 1,          // минимум сообщений для показа шкалы
     enableHotkeys: true,     // Alt + ArrowUp / Alt + ArrowDown
-    nativeHashNavigation: true, // использовать #message-<id> и навигацию приложения
     hashRetryMs: 300,        // пауза перед проверкой/повтором hash-перехода
     hashRetryAttempts: 3,    // сколько раз повторить, если приложение сбросило hash
-    scrollTopMargin: 24,     // отступ сверху при прокрутке к сообщению (px)
-    maxSeekSteps: 26,        // предохранитель от бесконечного поиска
     maxCachedSessions: 30,   // максимум сессий в localStorage
     userPreviewLimit: 220,
     assistantPreviewLimit: 280
@@ -656,15 +653,6 @@
         background: var(--qnav-tick-hover);
       }
 
-      @keyframes oc-qnav-seek-pulse {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.3; }
-      }
-      .oc-qnav-item.is-seeking .oc-qnav-bar {
-        background: var(--qnav-tick-bookmark);
-        animation: oc-qnav-seek-pulse 520ms ease-in-out infinite;
-      }
-
       .oc-qnav-popover {
         position: fixed;
         z-index: 10000;
@@ -791,8 +779,6 @@
     let itemButtons = [];
     let viewport = null;
     let hoveredIndex = -1;
-    let seekingId = null;
-    let seekAbort = null;
     let hideTimer = 0;
     let rescanTimer = 0;
     let rafScroll = 0;
@@ -1129,11 +1115,9 @@
         const turn = orderedTurns[i];
         const bar = btn.firstElementChild;
         const isBookmarked = turn ? bookmarks.has(turn.id) : false;
-        const isSeeking = turn && turn.id === seekingId;
 
         btn.classList.toggle('is-bookmarked', isBookmarked);
         btn.classList.toggle('is-hovered', i === hoveredIndex);
-        btn.classList.toggle('is-seeking', Boolean(isSeeking));
 
         if (hoveredIndex === -1) {
           bar.style.width = `${isBookmarked ? BOOKMARK_REST_WIDTH : REST_WIDTH}px`;
@@ -1306,30 +1290,53 @@
     };
 
     let hashNavToken = 0;
+    let stopHashRetry = () => {};
 
     const navigateToTurn = (turnOrIndex) => {
-      const index = typeof turnOrIndex === 'number'
-        ? turnOrIndex
-        : orderedTurns.indexOf(turnOrIndex);
       const turn = typeof turnOrIndex === 'number'
         ? orderedTurns[turnOrIndex]
         : turnOrIndex;
 
       if (!turn?.id) return;
 
-      if (!CONFIG.nativeHashNavigation) {
-        if (index >= 0) scrollToTurn(index);
-        return;
-      }
+      stopHashRetry();
 
       const hash = `#message-${turn.id}`;
       const token = ++hashNavToken;
       let attempts = 0;
+      let cleaned = false;
 
-      const fallback = () => {
-        if (token !== hashNavToken) return;
-        if (index >= 0) scrollToTurn(index);
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        vp?.removeEventListener('wheel', onInterrupt);
+        vp?.removeEventListener('pointerdown', onInterrupt);
+        vp?.removeEventListener('touchstart', onInterrupt);
+        window.removeEventListener('keydown', onKeyInterrupt);
       };
+
+      const interrupt = () => {
+        if (token !== hashNavToken) return;
+        hashNavToken += 1;
+        cleanup();
+      };
+
+      const onInterrupt = () => interrupt();
+      const onKeyInterrupt = (e) => {
+        if (e.altKey) return;
+        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
+          interrupt();
+        }
+      };
+
+      const vp = findViewport();
+      if (vp) {
+        vp.addEventListener('wheel', onInterrupt, { passive: true });
+        vp.addEventListener('pointerdown', onInterrupt, { passive: true });
+        vp.addEventListener('touchstart', onInterrupt, { passive: true });
+      }
+      window.addEventListener('keydown', onKeyInterrupt, { passive: true });
+      stopHashRetry = cleanup;
 
       const verify = () => {
         if (token !== hashNavToken) return;
@@ -1339,230 +1346,24 @@
           if (attempts++ < CONFIG.hashRetryAttempts) {
             location.hash = hash;
             setTimeout(verify, CONFIG.hashRetryMs);
-            return;
+          } else {
+            cleanup();
           }
-          fallback();
           return;
         }
 
         // Hash на месте; ждём, пока виртуализация смонтирует сообщение.
-        if (findTurnRow(turn.id)) return;
-
-        if (attempts++ < CONFIG.hashRetryAttempts) {
-          setTimeout(verify, CONFIG.hashRetryMs);
+        if (findTurnRow(turn.id) || attempts++ >= CONFIG.hashRetryAttempts) {
+          cleanup();
           return;
         }
-        fallback();
+
+        setTimeout(verify, CONFIG.hashRetryMs);
       };
 
       setMessageHash(hash);
       flashWhenMounted(turn.id);
       setTimeout(verify, CONFIG.hashRetryMs);
-    };
-
-    // --- Ожидание отрисовки виртуального окна ---
-    const waitForVirtualRender = (ms = 80) =>
-      new Promise((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          if (obs) obs.disconnect();
-          requestAnimationFrame(() => resolve());
-        };
-        const timer = setTimeout(finish, ms);
-        const container = document.querySelector('[data-timeline-virtual-content]');
-        const obs = container ? new MutationObserver(finish) : null;
-        if (obs) obs.observe(container, { childList: true, subtree: true });
-      });
-
-    const cancelActiveSeek = () => {
-      if (seekAbort) {
-        seekAbort();
-        seekAbort = null;
-      }
-      if (seekingId !== null) {
-        seekingId = null;
-        updateWave();
-      }
-    };
-
-    // --- Умная прокрутка к сообщению (работает с виртуализацией) ---
-    const scrollToTurn = async (index) => {
-      const turn = orderedTurns[index];
-      const vp = findViewport();
-      if (!turn || !vp) return;
-
-      cancelActiveSeek();
-
-      const targetId = turn.id;
-      const indexById = new Map(orderedTurns.map((t, idx) => [t.id, idx]));
-      let aborted = false;
-
-      const onUserInterrupt = () => {
-        aborted = true;
-        cleanup();
-      };
-
-      const onKeyInterrupt = (e) => {
-        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key) && !e.altKey) {
-          onUserInterrupt();
-        }
-      };
-
-      const cleanup = () => {
-        vp.removeEventListener('wheel', onUserInterrupt);
-        vp.removeEventListener('pointerdown', onUserInterrupt);
-        vp.removeEventListener('touchstart', onUserInterrupt);
-        window.removeEventListener('keydown', onKeyInterrupt);
-        if (seekingId === targetId) {
-          seekingId = null;
-          updateWave();
-        }
-        if (seekAbort === onUserInterrupt) seekAbort = null;
-      };
-
-      seekAbort = onUserInterrupt;
-      vp.addEventListener('wheel', onUserInterrupt, { passive: true });
-      vp.addEventListener('pointerdown', onUserInterrupt, { passive: true });
-      vp.addEventListener('touchstart', onUserInterrupt, { passive: true });
-      window.addEventListener('keydown', onKeyInterrupt, { passive: true });
-
-      const findTargetRows = () => {
-        const rows = getVirtualRows();
-        const userRow = rows.find((r) => r.msgId === targetId && r.isUser) || null;
-        const anyRow = rows
-          .filter((r) => r.msgId === targetId && !r.isIgnored)
-          .sort((a, b) => a.top - b.top)[0] || null;
-        return { rows, userRow, anyRow };
-      };
-
-      // Быстрый путь: сообщение уже смонтировано в DOM
-      const initial = findTargetRows();
-      if (initial.userRow) {
-        const dest = Math.max(0, initial.userRow.top - CONFIG.scrollTopMargin);
-        vp.scrollTo({ top: dest, behavior: 'smooth' });
-        flashElement(initial.userRow.msgEl);
-        cleanup();
-        return;
-      }
-
-      seekingId = targetId;
-      updateWave();
-
-      const getMaxScroll = () => Math.max(0, vp.scrollHeight - vp.clientHeight);
-      const clampScroll = (y) => Math.max(0, Math.min(getMaxScroll(), Math.round(y)));
-
-      // Первая оценка позиции: кэшированный top -> интерполяция по соседям -> доля от высоты
-      let guessY;
-      if (turn.top != null) {
-        guessY = turn.top - CONFIG.scrollTopMargin;
-      } else {
-        let prevKnown = null;
-        let nextKnown = null;
-        for (let i = index - 1; i >= 0; i--) {
-          if (orderedTurns[i].top != null) { prevKnown = { i, top: orderedTurns[i].top }; break; }
-        }
-        for (let i = index + 1; i < orderedTurns.length; i++) {
-          if (orderedTurns[i].top != null) { nextKnown = { i, top: orderedTurns[i].top }; break; }
-        }
-        if (prevKnown && nextKnown) {
-          const frac = (index - prevKnown.i) / (nextKnown.i - prevKnown.i);
-          guessY = prevKnown.top + frac * (nextKnown.top - prevKnown.top) - CONFIG.scrollTopMargin;
-        } else {
-          const ratio = orderedTurns.length > 1 ? index / orderedTurns.length : 0;
-          guessY = ratio * getMaxScroll();
-        }
-      }
-
-      let lowY = 0;
-      let highY = getMaxScroll();
-      let highLocked = false;
-      let nextY = clampScroll(guessY);
-
-      const compareOrder = (msgId) => {
-        const knownIdx = indexById.get(msgId);
-        if (knownIdx != null) return index - knownIdx;
-        // ID сообщений OpenCode лексикографически упорядочены по времени
-        return targetId.localeCompare(msgId);
-      };
-
-      for (let step = 0; step < CONFIG.maxSeekSteps && !aborted; step++) {
-        vp.scrollTop = nextY;
-        await waitForVirtualRender(85);
-        if (aborted) break;
-
-        scanMountedDom();
-        const { rows, userRow, anyRow } = findTargetRows();
-
-        if (userRow) {
-          // Нашли! Ставим точно на начало промпта и один раз перепроверяем после доотрисовки
-          vp.scrollTop = clampScroll(userRow.top - CONFIG.scrollTopMargin);
-          await waitForVirtualRender(90);
-          if (!aborted) {
-            const verify = findTargetRows().userRow;
-            if (verify && Math.abs(vp.scrollTop - (verify.top - CONFIG.scrollTopMargin)) > 16) {
-              vp.scrollTop = clampScroll(verify.top - CONFIG.scrollTopMargin);
-            }
-            flashElement((verify || userRow).msgEl);
-          }
-          break;
-        }
-
-        const maxScroll = getMaxScroll();
-        if (!highLocked) highY = maxScroll;
-        else highY = Math.min(highY, maxScroll);
-
-        // Попали на ответ нужного хода — сам промпт строго выше
-        if (anyRow) {
-          highLocked = true;
-          highY = Math.min(highY, anyRow.top);
-          if (vp.scrollTop <= 0) break;
-          const jumpUp = Math.max(vp.clientHeight * 0.8, 420);
-          nextY = clampScroll(vp.scrollTop - jumpUp);
-          continue;
-        }
-
-        // Определяем, выше мы цели или ниже, по видимым в DOM строкам
-        const activeRows = rows.filter((r) => !r.isIgnored);
-        if (activeRows.length === 0) break;
-
-        activeRows.sort((a, b) => a.top - b.top);
-        const firstCmp = compareOrder(activeRows[0].msgId);
-        const lastCmp = compareOrder(activeRows[activeRows.length - 1].msgId);
-
-        if (firstCmp < 0) {
-          // Цель ВЫШЕ текущего окна
-          highLocked = true;
-          highY = Math.min(highY, vp.scrollTop);
-          if (vp.scrollTop <= 0) break;
-          const mid = Math.floor((lowY + highY) / 2);
-          nextY = mid >= vp.scrollTop - 40
-            ? clampScroll(vp.scrollTop - Math.max(vp.clientHeight * 0.75, 360))
-            : clampScroll(mid);
-        } else if (lastCmp > 0) {
-          // Цель НИЖЕ текущего окна
-          lowY = Math.max(lowY, vp.scrollTop);
-          if (vp.scrollTop >= maxScroll - 2) break;
-          const mid = Math.ceil((lowY + highY) / 2);
-          nextY = mid <= vp.scrollTop + 40
-            ? clampScroll(vp.scrollTop + Math.max(vp.clientHeight * 0.75, 360))
-            : clampScroll(mid);
-        } else {
-          // Цель между верхним и нижним видимым сообщением — ждём дорендер и выходим
-          await waitForVirtualRender(110);
-          const retry = findTargetRows().userRow;
-          if (retry && !aborted) {
-            vp.scrollTop = clampScroll(retry.top - CONFIG.scrollTopMargin);
-            flashElement(retry.msgEl);
-          }
-          break;
-        }
-      }
-
-      cleanup();
-      updateActiveTicks();
     };
 
     // --- Подписка на вьюпорт и рендер шкалы ---
@@ -1585,7 +1386,8 @@
     const renderRail = () => {
       const sid = getSessionId();
       if (sid !== currentSessionId) {
-        cancelActiveSeek();
+        hashNavToken += 1;
+        stopHashRetry();
         currentSessionId = sid;
         hoveredIndex = -1;
         popover.classList.remove('is-open');
