@@ -320,7 +320,8 @@
     const style = document.createElement('style');
     style.id = 'oc-qnav-styles';
     style.textContent = `
-      .oc-qnav-root {
+      .oc-qnav-root,
+      .oc-qnav-popover {
         --qnav-tick: rgba(255, 255, 255, 0.22);
         --qnav-tick-active: rgba(255, 255, 255, 0.78);
         --qnav-tick-hover: #ffffff;
@@ -332,7 +333,9 @@
         --qnav-body: rgba(168, 177, 194, 0.84);
         --qnav-icon: rgba(168, 177, 194, 0.72);
         --qnav-icon-hover: #ffffff;
+      }
 
+      .oc-qnav-root {
         position: fixed;
         top: 50%;
         transform: translateY(-50%);
