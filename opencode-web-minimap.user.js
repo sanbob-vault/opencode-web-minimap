@@ -573,6 +573,21 @@
     return null;
   };
 
+  // Node-only test hook; browsers have window, Node does not.
+  if (typeof module === 'object' && module.exports && typeof window === 'undefined') {
+    module.exports = {
+      parseApiItem,
+      getApiList,
+      extractPartsText,
+      extractContentText,
+      cleanText,
+      isLikelyOpenCodeRoute,
+      getRouteSessionId,
+      isBaseForCurrentServer
+    };
+    return;
+  }
+
   const findPrecedingUserId = (sessionId, created) => {
     if (!Number.isFinite(created)) return null;
     let best = null;
