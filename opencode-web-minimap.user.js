@@ -38,8 +38,27 @@
 
   /** @type {Map<string, Map<string, any>>} sessionId -> Map<msgId, turnObj> */
   const sessionStore = new Map();
-  let lastApiMeta = { origin: null, directory: null };
+  let lastApiMeta = { origin: null, directory: null, apiPrefix: null, auth: null };
   let onDataUpdated = null;
+  let dataUpdateSuppression = 0;
+  let dataUpdatePending = false;
+
+  const notifyDataUpdated = () => {
+    if (typeof onDataUpdated !== 'function') return;
+    if (dataUpdateSuppression > 0) {
+      dataUpdatePending = true;
+      return;
+    }
+    onDataUpdated();
+  };
+
+  const finishDataUpdateBatch = () => {
+    dataUpdateSuppression = Math.max(0, dataUpdateSuppression - 1);
+    if (dataUpdateSuppression === 0 && dataUpdatePending) {
+      dataUpdatePending = false;
+      if (typeof onDataUpdated === 'function') onDataUpdated();
+    }
+  };
 
   const cleanText = (str, limit = 0) => {
     const s = (str || '').replace(/\s+/g, ' ').trim();
@@ -417,9 +436,6 @@
         })) {
           anyChange = true;
         }
-
-        // Этот user мог закрыть assistant, который пришёл на предыдущей странице
-        if (resolvePendingAssistants(sid)) anyChange = true;
         continue;
       }
 
@@ -449,9 +465,7 @@
       if (resolvePendingAssistants(sid)) anyChange = true;
     }
 
-    if (anyChange && typeof onDataUpdated === 'function') {
-      onDataUpdated();
-    }
+    if (anyChange) notifyDataUpdated();
 
     return anyChange;
   };
@@ -471,19 +485,37 @@
           ? input.href
           : input?.url || '';
 
-      // Запоминаем directory-параметр OpenCode на случай ручной догрузки
+      // Запоминаем origin/prefix/directory/auth на случай ручной догрузки
       if (urlStr.includes('/session')) {
         try {
           const parsed = new URL(urlStr, location.origin);
           lastApiMeta.origin = parsed.origin;
-          const dirParam = parsed.searchParams.get('directory');
+
+          const pathMatch = parsed.pathname.match(
+            /^(.*)\/session\/[^/]+\/message(?:\/|$)/
+          );
+          if (pathMatch) lastApiMeta.apiPrefix = pathMatch[1] || '';
+
+          // v2: location[directory]; v1: directory
+          const dirParam =
+            parsed.searchParams.get('location[directory]') ||
+            parsed.searchParams.get('directory');
           if (dirParam) lastApiMeta.directory = dirParam;
-          const headers = init?.headers || (input instanceof Request ? input.headers : null);
-          if (headers) {
-            const hDir = headers instanceof Headers
-              ? headers.get('x-opencode-directory')
-              : headers['x-opencode-directory'] || headers['X-Opencode-Directory'];
-            if (hDir) lastApiMeta.directory = hDir;
+
+          const headerSources = [];
+          if (init?.headers) headerSources.push(init.headers);
+          if (input instanceof Request) headerSources.push(input.headers);
+
+          for (const source of headerSources) {
+            try {
+              const headers = source instanceof Headers ? source : new Headers(source);
+              const auth = headers.get('authorization');
+              if (auth) lastApiMeta.auth = auth;
+
+              // legacy v1; для v2 директория приходит в query
+              const hDir = headers.get('x-opencode-directory');
+              if (hDir) lastApiMeta.directory = hDir;
+            } catch { /* ignore */ }
           }
         } catch { /* ignore */ }
       }
@@ -763,6 +795,11 @@
     let rafScroll = 0;
     let resizeObserver = null;
     const hydratedSessions = new Set();
+    const hydrateInFlight = new Set();
+    const hydrationFailures = new Map(); // sessionId -> { attempts, retryAt }
+    const HYDRATION_MAX_ATTEMPTS = 3;
+    const HYDRATION_RETRY_MS = 1500;
+    const HYDRATION_COOLDOWN_MS = 30000;
 
     // --- Закладки ---
     const getBookmarks = () => {
@@ -904,24 +941,128 @@
       return changed;
     };
 
-    // --- Однократная мягкая догрузка истории из локального API (если fetch пропустили) ---
-    const tryHydrateFromApi = (sessionId) => {
-      if (!sessionId || !sessionId.startsWith('ses_') || hydratedSessions.has(sessionId)) return;
-      hydratedSessions.add(sessionId);
+    // --- Догрузка истории из локального API (если fetch пропустили) ---
+    const tryHydrateFromApi = async (sessionId, attempt = 0) => {
+      if (!sessionId?.startsWith('ses_')) return;
+      if (hydratedSessions.has(sessionId) || hydrateInFlight.has(sessionId)) return;
 
-      const origin = lastApiMeta.origin || decodeServerOrigin();
-      const url = new URL(`/session/${encodeURIComponent(sessionId)}/message`, origin);
-      if (lastApiMeta.directory) url.searchParams.set('directory', lastApiMeta.directory);
+      const failure = hydrationFailures.get(sessionId);
+      // Плановый retry (attempt > 0) не должен блокироваться собственным retryAt.
+      if (attempt === 0 && failure?.retryAt > Date.now()) return;
 
-      const headers = {};
-      if (lastApiMeta.directory) headers['x-opencode-directory'] = lastApiMeta.directory;
+      hydrateInFlight.add(sessionId);
+      dataUpdateSuppression += 1;
+      let success = false;
 
-      nativeFetch(url.href, { credentials: 'include', headers })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data) ingestApiMessages(sessionId, data);
-        })
-        .catch(() => { /* silently ignore */ });
+      try {
+        const origin = lastApiMeta.origin || decodeServerOrigin();
+        const observedPrefix = lastApiMeta.apiPrefix;
+        const prefixes = observedPrefix != null
+          ? [...new Set([observedPrefix, observedPrefix ? '' : '/api'])]
+          : ['/api', ''];
+
+        for (const prefix of prefixes) {
+          const base = new URL(
+            `${prefix}/session/${encodeURIComponent(sessionId)}/message`,
+            origin
+          );
+          base.searchParams.set('limit', '200');
+          base.searchParams.set('order', 'asc');
+
+          if (lastApiMeta.directory) {
+            base.searchParams.set('location[directory]', lastApiMeta.directory);
+            if (!prefix) base.searchParams.set('directory', lastApiMeta.directory);
+          }
+
+          const headers = {};
+          if (lastApiMeta.auth) headers.Authorization = lastApiMeta.auth;
+          if (!prefix && lastApiMeta.directory) {
+            headers['x-opencode-directory'] = lastApiMeta.directory;
+          }
+
+          let cursor = null;
+          let page = 0;
+          let usable = true;
+
+          do {
+            const url = new URL(base.href);
+
+            // ВАЖНО: cursor нельзя комбинировать с order.
+            if (cursor) {
+              url.searchParams.delete('order');
+              url.searchParams.set('cursor', cursor);
+            }
+
+            const timeoutSignal =
+              typeof AbortSignal !== 'undefined' &&
+              typeof AbortSignal.timeout === 'function'
+                ? AbortSignal.timeout(15000)
+                : undefined;
+
+            const res = await nativeFetch(url.href, {
+              credentials: 'include',
+              headers,
+              ...(timeoutSignal ? { signal: timeoutSignal } : {})
+            });
+
+            if (!res.ok) {
+              usable = false;
+              break;
+            }
+
+            const contentType = res.headers?.get('content-type') || '';
+            if (!contentType.includes('json')) {
+              usable = false;
+              break;
+            }
+
+            const data = await res.json();
+            const pageItems = getApiList(data);
+            if (!pageItems) {
+              usable = false;
+              break;
+            }
+
+            if (pageItems.length > 0) ingestApiMessages(sessionId, data);
+
+            cursor = data?.cursor?.next ?? null;
+            page += 1;
+
+            // cursor.next может быть не-null на последней странице
+            if (pageItems.length === 0) break;
+          } while (cursor && page < 20);
+
+          if (usable) {
+            success = true;
+            break;
+          }
+        }
+      } catch {
+        /* ниже сработает retry/cooldown */
+      } finally {
+        hydrateInFlight.delete(sessionId);
+        finishDataUpdateBatch();
+
+        if (success) {
+          hydratedSessions.add(sessionId);
+          hydrationFailures.delete(sessionId);
+        } else {
+          const previousAttempts = hydrationFailures.get(sessionId)?.attempts ?? attempt;
+          const attempts = previousAttempts + 1;
+          const delay = attempts <= HYDRATION_MAX_ATTEMPTS
+            ? HYDRATION_RETRY_MS * attempts
+            : HYDRATION_COOLDOWN_MS;
+
+          hydrationFailures.set(sessionId, {
+            attempts,
+            retryAt: Date.now() + delay
+          });
+
+          if (attempts <= HYDRATION_MAX_ATTEMPTS) {
+            setTimeout(() => tryHydrateFromApi(sessionId, attempts), delay);
+          }
+        }
+      }
     };
 
     // --- Сортировка ходов в хронологическом порядке ---
