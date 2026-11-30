@@ -47,7 +47,12 @@
   const sessionStore = new Map();
   /** @type {Map<string, string>} sessionId -> revert messageID (всё, что >= него, скрыто приложением) */
   const sessionReverts = new Map();
-  let lastApiMeta = { origin: null, directory: null, apiPrefix: null, auth: null };
+  /** @type {Map<string, {baseUrl: string, origin: string, apiPrefix: string, directory: string|null, auth: string|null, updatedAt: number}>} `${serverScope}|${baseUrl}` */
+  const apiMetaByBase = new Map();
+  /** @type {Map<string, string>} `${serverScope}|${sessionId}` -> baseUrl */
+  const sessionApiBase = new Map();
+  /** @type {Map<string, {directory: string, updatedAt: number}>} `${serverScope}|${baseUrl}|${sessionId}` */
+  const sessionMetaByKey = new Map();
   let onDataUpdated = null;
   let dataUpdateSuppression = 0;
   let dataUpdatePending = false;
@@ -69,7 +74,7 @@
     }
   };
 
-  const applySessionMeta = (sessionId, payload) => {
+  const applySessionMeta = (sessionId, payload, responseBaseUrl) => {
     if (!sessionId?.startsWith('ses_')) return false;
 
     const meta = payload?.data && typeof payload.data === 'object'
@@ -81,6 +86,18 @@
 
     const metaId = meta.id || meta.sessionID || meta.sessionId;
     if (metaId && metaId !== sessionId) return false;
+
+    const baseUrl = normalizeBaseUrl(responseBaseUrl);
+    const scope = getServerScope();
+    if (baseUrl && isBaseForCurrentServer(baseUrl, decodeServerOrigin(), location.origin)) {
+      const directory = meta.location?.directory || meta.directory || null;
+      if (typeof directory === 'string' && directory) {
+        sessionMetaByKey.set(`${scope}|${baseUrl}|${sessionId}`, {
+          directory,
+          updatedAt: Date.now()
+        });
+      }
+    }
 
     const revertId = meta.revert?.messageID || meta.revert?.messageId || null;
     const previous = sessionReverts.get(sessionId) || null;
@@ -103,21 +120,84 @@
     return s.slice(0, limit).trimEnd() + '…';
   };
 
-  const getSessionId = () => {
-    const m = location.pathname.match(/\/session\/([^/?#]+)/);
-    return m ? m[1] : `path:${location.pathname}`;
+  const trimTrailingSlash = (value) => (value.length > 1 ? value.replace(/\/+$/, '') : value);
+
+  const normalizeBaseUrl = (value) => {
+    try {
+      const fallback = typeof location !== 'undefined' ? location.origin : 'http://localhost';
+      const parsed = new URL(value, fallback);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      const path = trimTrailingSlash(parsed.pathname || '');
+      return `${parsed.origin}${path === '/' ? '' : path}`;
+    } catch {
+      return null;
+    }
   };
 
+  const getServerKeyFromPath = (path = location.pathname) => {
+    const match = String(path).match(/\/server\/([^/]+)/);
+    return match ? match[1] : null;
+  };
+
+  const getServerScope = () => getServerKeyFromPath() || location.origin;
+
+  const parseOpenCodeRoute = (path = location.pathname) => {
+    const clean = String(path).split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+    const match = clean.match(/^(?:.*?\/server\/([^/]+))?\/session\/(ses_[^/]+)$/);
+    if (!match) return null;
+    return { serverKey: match[1] || null, sessionId: match[2] };
+  };
+
+  const isLikelyOpenCodeRoute = (path = location.pathname) =>
+    Boolean(parseOpenCodeRoute(path));
+
+  const getRouteSessionId = (path = location.pathname) =>
+    parseOpenCodeRoute(path)?.sessionId ?? null;
+
+  const getSessionId = () => getRouteSessionId() || `path:${location.pathname}`;
+
   const decodeServerOrigin = () => {
-    const m = location.pathname.match(/\/server\/([^/]+)/);
-    if (!m) return location.origin;
+    const key = getServerKeyFromPath();
+    if (!key) return location.origin;
     try {
-      const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+      const b64 = key.replace(/-/g, '+').replace(/_/g, '/');
       const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
       const decoded = atob(b64 + pad);
-      if (/^https?:\/\//i.test(decoded)) return decoded.replace(/\/$/, '');
+      if (/^https?:\/\//i.test(decoded)) return trimTrailingSlash(decoded);
     } catch { /* fallback */ }
     return location.origin;
+  };
+
+  const isBaseForCurrentServer = (baseUrl, decodedServerUrl, pageOrigin) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    if (!normalized) return false;
+
+    let base;
+    try {
+      base = new URL(normalized);
+    } catch {
+      return false;
+    }
+
+    if (pageOrigin) {
+      try {
+        if (base.origin === new URL(pageOrigin).origin) return true;
+      } catch { /* ignore */ }
+    }
+
+    if (!decodedServerUrl) return false;
+    let decoded;
+    try {
+      decoded = new URL(decodedServerUrl);
+    } catch {
+      return false;
+    }
+    if (base.origin !== decoded.origin) return false;
+
+    const basePath = trimTrailingSlash(base.pathname || '');
+    const decodedPath = trimTrailingSlash(decoded.pathname || '');
+    if (!decodedPath || decodedPath === '/') return true;
+    return basePath === decodedPath || basePath.startsWith(`${decodedPath}/`);
   };
 
   const readJsonStorage = (key, fallback) => {
@@ -581,6 +661,83 @@
   const nativeFetch = window.fetch.bind(window);
   let fetchPatched = false;
 
+  const getRequestBaseInfo = (urlStr, init, input) => {
+    if (!urlStr || !urlStr.includes('/session')) return null;
+    try {
+      const parsed = new URL(urlStr, location.origin);
+      const pathMatch = parsed.pathname.match(
+        /^(.*)\/session\/([^/]+)(\/message)?\/?$/
+      );
+      if (!pathMatch) return null;
+
+      let sid;
+      try {
+        sid = decodeURIComponent(pathMatch[2]);
+      } catch {
+        sid = pathMatch[2];
+      }
+      if (!sid.startsWith('ses_')) return null;
+
+      const baseUrl = normalizeBaseUrl(`${parsed.origin}${pathMatch[1] || ''}`);
+      if (!baseUrl) return null;
+
+      let auth = null;
+      let headerDirectory = null;
+      const headerSources = [];
+      if (init?.headers) headerSources.push(init.headers);
+      if (typeof Request !== 'undefined' && input instanceof Request) {
+        headerSources.push(input.headers);
+      }
+
+      for (const source of headerSources) {
+        try {
+          const headers = source instanceof Headers ? source : new Headers(source);
+          const value = headers.get('authorization');
+          if (value) auth = value;
+          const directory = headers.get('x-opencode-directory');
+          if (directory) headerDirectory = directory;
+        } catch { /* ignore */ }
+      }
+
+      const directory =
+        parsed.searchParams.get('location[directory]') ||
+        parsed.searchParams.get('directory') ||
+        headerDirectory ||
+        null;
+
+      return {
+        sid,
+        baseUrl,
+        origin: parsed.origin,
+        apiPrefix: pathMatch[1] || '',
+        directory,
+        auth,
+        isMessage: Boolean(pathMatch[3])
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const rememberRequestBase = (info, scope) => {
+    if (!info || scope !== getServerScope()) return;
+    // Фоновые запросы других сессий не должны перетирать base/auth текущей.
+    if (info.sid !== getRouteSessionId()) return;
+    if (!isBaseForCurrentServer(info.baseUrl, decodeServerOrigin(), location.origin)) return;
+
+    const key = `${scope}|${info.baseUrl}`;
+    const previous = apiMetaByBase.get(key);
+    apiMetaByBase.set(key, {
+      baseUrl: info.baseUrl,
+      origin: info.origin,
+      apiPrefix: info.apiPrefix,
+      directory: info.directory || previous?.directory || null,
+      auth: info.auth || previous?.auth || null,
+      updatedAt: Date.now()
+    });
+    sessionApiBase.set(`${scope}|${info.sid}`, info.baseUrl);
+  };
+
   const installFetchTap = () => {
     if (fetchPatched) return;
     fetchPatched = true;
@@ -592,68 +749,33 @@
           ? input.href
           : input?.url || '';
 
-      // Запоминаем origin/prefix/directory/auth на случай ручной догрузки
-      if (urlStr.includes('/session')) {
-        try {
-          const parsed = new URL(urlStr, location.origin);
-          lastApiMeta.origin = parsed.origin;
-
-          const pathMatch = parsed.pathname.match(
-            /^(.*)\/session\/[^/]+\/message(?:\/|$)/
-          );
-          if (pathMatch) lastApiMeta.apiPrefix = pathMatch[1] || '';
-
-          // v2: location[directory]; v1: directory
-          const dirParam =
-            parsed.searchParams.get('location[directory]') ||
-            parsed.searchParams.get('directory');
-          if (dirParam) lastApiMeta.directory = dirParam;
-
-          const headerSources = [];
-          if (init?.headers) headerSources.push(init.headers);
-          if (input instanceof Request) headerSources.push(input.headers);
-
-          for (const source of headerSources) {
-            try {
-              const headers = source instanceof Headers ? source : new Headers(source);
-              const auth = headers.get('authorization');
-              if (auth) lastApiMeta.auth = auth;
-
-              // legacy v1; для v2 директория приходит в query
-              const hDir = headers.get('x-opencode-directory');
-              if (hDir) lastApiMeta.directory = hDir;
-            } catch { /* ignore */ }
-          }
-        } catch { /* ignore */ }
-      }
+      const requestScope = getServerScope();
+      const info = getRequestBaseInfo(urlStr, init, input);
+      rememberRequestBase(info, requestScope);
 
       const promise = nativeFetch(input, init);
 
-      const msgMatch = urlStr.match(/\/session\/([^/?#]+)\/message(?:\b|[/?#])/);
-      if (msgMatch) {
-        const sid = decodeURIComponent(msgMatch[1]);
+      if (info?.isMessage) {
         promise.then((res) => {
           if (!res || !res.ok) return;
+          if (requestScope !== getServerScope()) return;
           const ct = res.headers?.get('content-type') || '';
           if (!ct.includes('json')) return;
-          res.clone().json().then((data) => ingestApiMessages(sid, data)).catch(() => {});
+          res.clone().json().then((data) => ingestApiMessages(info.sid, data)).catch(() => {});
         }).catch(() => {});
       }
 
       // Метаданные сессии: revert.messageID скрывает часть истории от приложения.
-      const sessionMatch = urlStr.match(/\/session\/([^/?#]+)(?:[?#]|$)/);
-      if (sessionMatch) {
-        const sid = decodeURIComponent(sessionMatch[1]);
-        if (sid.startsWith('ses_')) {
-          promise.then((res) => {
-            if (!res || !res.ok) return;
-            const ct = res.headers?.get('content-type') || '';
-            if (!ct.includes('json')) return;
-            res.clone().json().then((data) => {
-              if (applySessionMeta(sid, data)) notifyDataUpdated();
-            }).catch(() => {});
+      if (info && !info.isMessage) {
+        promise.then((res) => {
+          if (!res || !res.ok) return;
+          if (requestScope !== getServerScope()) return;
+          const ct = res.headers?.get('content-type') || '';
+          if (!ct.includes('json')) return;
+          res.clone().json().then((data) => {
+            if (applySessionMeta(info.sid, data, info.baseUrl)) notifyDataUpdated();
           }).catch(() => {});
-        }
+        }).catch(() => {});
       }
 
       return promise;
@@ -661,6 +783,67 @@
   };
 
   installFetchTap();
+
+  const getCandidateDirectory = (scope, baseUrl, sessionId) => {
+    const meta = apiMetaByBase.get(`${scope}|${baseUrl}`);
+    if (meta?.directory) return meta.directory;
+    return sessionMetaByKey.get(`${scope}|${baseUrl}|${sessionId}`)?.directory ?? null;
+  };
+
+  const resolveApiBase = (sessionId) => {
+    const scope = getServerScope();
+    const pageOrigin = location.origin;
+    const decoded = decodeServerOrigin();
+    const decodedBase = normalizeBaseUrl(decoded);
+    const candidates = [];
+    const seen = new Set();
+
+    const add = (baseUrl, source, allowAuth = true) => {
+      const base = normalizeBaseUrl(baseUrl);
+      if (!base || seen.has(base)) return;
+      if (!isBaseForCurrentServer(base, decoded, pageOrigin)) return;
+      seen.add(base);
+      const meta = apiMetaByBase.get(`${scope}|${base}`);
+      const basePath = trimTrailingSlash(new URL(base).pathname || '');
+      candidates.push({
+        baseUrl: base,
+        apiPrefix: basePath === '/' ? '' : basePath,
+        auth: allowAuth ? meta?.auth ?? null : null,
+        directory: getCandidateDirectory(scope, base, sessionId),
+        source
+      });
+    };
+
+    // 1. Base, реально увиденный fetch-tap для текущей сессии.
+    const observed = sessionApiBase.get(`${scope}|${sessionId}`);
+    if (observed) add(observed, 'observed-session');
+
+    // 2. Известные метаданные для decoded base.
+    if (decodedBase) {
+      if (!/\/api$/.test(decodedBase)) add(`${decodedBase}/api`, 'decoded-api');
+      add(decodedBase, 'decoded');
+    }
+
+    // 3. Наблюдаемый same-origin base текущей страницы/прокси.
+    add(`${pageOrigin}/api`, 'page-api');
+    add(pageOrigin, 'page');
+
+    // 4. Безопасные fallback-кандидаты того же сервера, без auth.
+    if (decodedBase) {
+      if (!/\/api$/.test(decodedBase)) add(`${decodedBase}/api`, 'fallback-decoded-api', false);
+      add(decodedBase, 'fallback-decoded', false);
+    }
+    add(`${pageOrigin}/api`, 'fallback-page-api', false);
+    add(pageOrigin, 'fallback-page', false);
+
+    const first = candidates[0] || null;
+    return {
+      baseUrl: first?.baseUrl ?? null,
+      auth: first?.auth ?? null,
+      directory: first?.directory ?? null,
+      candidates
+    };
+  };
 
   // --- Запуск UI после загрузки DOM ---
   const isOpenCodePage = () =>
@@ -908,9 +1091,9 @@
     let rescanTimer = 0;
     let rafScroll = 0;
     let resizeObserver = null;
-    const hydratedSessions = new Set();
-    const hydrateInFlight = new Set();
-    const hydrationFailures = new Map(); // sessionId -> { attempts, retryAt }
+    const hydratedSessions = new Set(); // `${serverScope}|${sessionId}`
+    const hydrateInFlight = new Set(); // `${serverScope}|${sessionId}`
+    const hydrationFailures = new Map(); // `${serverScope}|${sessionId}` -> { attempts, retryAt }
     const HYDRATION_MAX_ATTEMPTS = 3;
     const HYDRATION_RETRY_MS = 1500;
     const HYDRATION_COOLDOWN_MS = 30000;
@@ -1074,9 +1257,12 @@
     // --- Догрузка истории из локального API (если fetch пропустили) ---
     const tryHydrateFromApi = async (sessionId, attempt = 0) => {
       if (!sessionId?.startsWith('ses_')) return;
-      if (hydratedSessions.has(sessionId) || hydrateInFlight.has(sessionId)) return;
+      if (!nativeFetch) return;
 
-      const failure = hydrationFailures.get(sessionId);
+      const hydrationKey = `${getServerScope()}|${sessionId}`;
+      if (hydratedSessions.has(hydrationKey) || hydrateInFlight.has(hydrationKey)) return;
+
+      const failure = hydrationFailures.get(hydrationKey);
       // Плановый retry (attempt > 0) не должен блокироваться собственным retryAt.
       if (attempt === 0 && failure?.retryAt > Date.now()) return;
 
@@ -1084,39 +1270,37 @@
       // на asc-гидратацию. Asc-проход заново соберёт историю и разложит его сам.
       pendingAssistants.delete(sessionId);
 
-      hydrateInFlight.add(sessionId);
+      hydrateInFlight.add(hydrationKey);
       dataUpdateSuppression += 1;
       let success = false;
 
       try {
-        const origin = lastApiMeta.origin || decodeServerOrigin();
-        const observedPrefix = lastApiMeta.apiPrefix;
-        const prefixes = observedPrefix != null
-          ? [...new Set([observedPrefix, observedPrefix ? '' : '/api'])]
-          : ['/api', ''];
+        const resolved = resolveApiBase(sessionId);
 
-        for (const prefix of prefixes) {
+        for (const candidate of resolved.candidates) {
           const base = new URL(
-            `${prefix}/session/${encodeURIComponent(sessionId)}/message`,
-            origin
+            `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}/message`
           );
           base.searchParams.set('limit', '200');
           base.searchParams.set('order', 'asc');
 
-          if (lastApiMeta.directory) {
-            base.searchParams.set('location[directory]', lastApiMeta.directory);
-            if (!prefix) base.searchParams.set('directory', lastApiMeta.directory);
+          if (candidate.directory) {
+            base.searchParams.set('location[directory]', candidate.directory);
+            if (!candidate.apiPrefix) {
+              base.searchParams.set('directory', candidate.directory);
+            }
           }
 
           const headers = {};
-          if (lastApiMeta.auth) headers.Authorization = lastApiMeta.auth;
-          if (!prefix && lastApiMeta.directory) {
-            headers['x-opencode-directory'] = lastApiMeta.directory;
+          if (candidate.auth) headers.Authorization = candidate.auth;
+          if (!candidate.apiPrefix && candidate.directory) {
+            headers['x-opencode-directory'] = candidate.directory;
           }
 
           let cursor = null;
           let page = 0;
-          let usable = true;
+          let baseWorked = false;
+          let baseComplete = true;
 
           do {
             const url = new URL(base.href);
@@ -1139,23 +1323,18 @@
               ...(timeoutSignal ? { signal: timeoutSignal } : {})
             });
 
-            if (!res.ok) {
-              usable = false;
-              break;
-            }
-
             const contentType = res.headers?.get('content-type') || '';
-            if (!contentType.includes('json')) {
-              usable = false;
+            const data = res.ok && contentType.includes('json')
+              ? await res.json()
+              : null;
+            const pageItems = data ? getApiList(data) : null;
+
+            if (!pageItems) {
+              baseComplete = false;
               break;
             }
 
-            const data = await res.json();
-            const pageItems = getApiList(data);
-            if (!pageItems) {
-              usable = false;
-              break;
-            }
+            baseWorked = true;
 
             if (pageItems.length > 0) ingestApiMessages(sessionId, data);
 
@@ -1166,28 +1345,30 @@
             if (pageItems.length === 0) break;
           } while (cursor && page < 20);
 
-          if (usable) {
-            success = true;
+          // Если base ответил валидным JSON, другие кандидаты не пробуем:
+          // при неполной пагинации нужен retry, а не чужой base.
+          if (baseWorked) {
+            success = baseComplete;
             break;
           }
         }
       } catch {
         /* ниже сработает retry/cooldown */
       } finally {
-        hydrateInFlight.delete(sessionId);
+        hydrateInFlight.delete(hydrationKey);
         finishDataUpdateBatch();
 
         if (success) {
-          hydratedSessions.add(sessionId);
-          hydrationFailures.delete(sessionId);
+          hydratedSessions.add(hydrationKey);
+          hydrationFailures.delete(hydrationKey);
         } else {
-          const previousAttempts = hydrationFailures.get(sessionId)?.attempts ?? attempt;
+          const previousAttempts = hydrationFailures.get(hydrationKey)?.attempts ?? attempt;
           const attempts = previousAttempts + 1;
           const delay = attempts <= HYDRATION_MAX_ATTEMPTS
             ? HYDRATION_RETRY_MS * attempts
             : HYDRATION_COOLDOWN_MS;
 
-          hydrationFailures.set(sessionId, {
+          hydrationFailures.set(hydrationKey, {
             attempts,
             retryAt: Date.now() + delay
           });
