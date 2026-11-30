@@ -53,6 +53,11 @@
   const sessionApiBase = new Map();
   /** @type {Map<string, {directory: string, updatedAt: number}>} `${serverScope}|${baseUrl}|${sessionId}` */
   const sessionMetaByKey = new Map();
+
+  let scriptEnabled = false;
+  let tapEnabled = false;
+  let tapInstalled = false;
+  let tappedFetch = null;
   let onDataUpdated = null;
   let dataUpdateSuppression = 0;
   let dataUpdatePending = false;
@@ -256,6 +261,7 @@
       clearTimeout(persistTimer);
       persistTimer = 0;
     }
+    if (!scriptEnabled) return;
     if (dirtySessions.size === 0) return;
 
     const all = readJsonStorage(STORAGE_TURNS_KEY, {});
@@ -345,12 +351,14 @@
 
   const schedulePersist = (sessionId) => {
     if (sessionId) dirtySessions.add(sessionId);
+    if (!scriptEnabled) return;
     if (persistTimer) return;
     persistTimer = setTimeout(flushPersist, 450);
   };
 
   const upsertTurn = (sessionId, id, patch) => {
     if (!sessionId || !id) return false;
+    if (!scriptEnabled && !isLikelyOpenCodeRoute()) return false;
     const map = getSessionMap(sessionId);
     const prev = map.get(id) || {
       id,
@@ -598,6 +606,7 @@
   };
 
   const ingestApiMessages = (fallbackSessionId, payload) => {
+    if (!scriptEnabled && !isLikelyOpenCodeRoute()) return false;
     const list = getApiList(payload);
     if (!list || list.length === 0) return false;
 
@@ -658,8 +667,16 @@
   };
 
   // --- Пассивный перехват window.fetch (до загрузки SPA) ---
-  const nativeFetch = window.fetch.bind(window);
-  let fetchPatched = false;
+  let nativeFetch = null;
+  try {
+    const fetchImpl = window.fetch;
+    if (typeof fetchImpl === 'function') nativeFetch = fetchImpl.bind(window);
+  } catch {
+    nativeFetch = null;
+  }
+
+  const shouldTap = () =>
+    tapEnabled && (scriptEnabled || isLikelyOpenCodeRoute());
 
   const getRequestBaseInfo = (urlStr, init, input) => {
     if (!urlStr || !urlStr.includes('/session')) return null;
@@ -739,47 +756,61 @@
   };
 
   const installFetchTap = () => {
-    if (fetchPatched) return;
-    fetchPatched = true;
+    if (tapInstalled || !nativeFetch) return;
 
-    window.fetch = function (input, init) {
-      const urlStr = typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input?.url || '';
+    try {
+      tappedFetch = function (input, init) {
+        if (!tapEnabled || !shouldTap()) return nativeFetch(input, init);
 
-      const requestScope = getServerScope();
-      const info = getRequestBaseInfo(urlStr, init, input);
-      rememberRequestBase(info, requestScope);
+        const urlStr = typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input?.url || '';
 
-      const promise = nativeFetch(input, init);
+        const requestScope = getServerScope();
+        const info = getRequestBaseInfo(urlStr, init, input);
+        rememberRequestBase(info, requestScope);
 
-      if (info?.isMessage) {
-        promise.then((res) => {
-          if (!res || !res.ok) return;
-          if (requestScope !== getServerScope()) return;
-          const ct = res.headers?.get('content-type') || '';
-          if (!ct.includes('json')) return;
-          res.clone().json().then((data) => ingestApiMessages(info.sid, data)).catch(() => {});
-        }).catch(() => {});
-      }
+        const promise = nativeFetch(input, init);
 
-      // Метаданные сессии: revert.messageID скрывает часть истории от приложения.
-      if (info && !info.isMessage) {
-        promise.then((res) => {
-          if (!res || !res.ok) return;
-          if (requestScope !== getServerScope()) return;
-          const ct = res.headers?.get('content-type') || '';
-          if (!ct.includes('json')) return;
-          res.clone().json().then((data) => {
-            if (applySessionMeta(info.sid, data, info.baseUrl)) notifyDataUpdated();
+        if (info?.isMessage) {
+          promise.then((res) => {
+            if (!tapEnabled || !shouldTap()) return;
+            if (!res || !res.ok) return;
+            if (requestScope !== getServerScope()) return;
+            const ct = res.headers?.get('content-type') || '';
+            if (!ct.includes('json')) return;
+            res.clone().json().then((data) => ingestApiMessages(info.sid, data)).catch(() => {});
           }).catch(() => {});
-        }).catch(() => {});
-      }
+        }
 
-      return promise;
-    };
+        // Метаданные сессии: revert.messageID скрывает часть истории от приложения.
+        if (info && !info.isMessage) {
+          promise.then((res) => {
+            if (!tapEnabled || !shouldTap()) return;
+            if (!res || !res.ok) return;
+            if (requestScope !== getServerScope()) return;
+            const ct = res.headers?.get('content-type') || '';
+            if (!ct.includes('json')) return;
+            res.clone().json().then((data) => {
+              if (applySessionMeta(info.sid, data, info.baseUrl)) notifyDataUpdated();
+            }).catch(() => {});
+          }).catch(() => {});
+        }
+
+        return promise;
+      };
+
+      window.fetch = tappedFetch;
+      tapInstalled = window.fetch === tappedFetch;
+      tapEnabled = tapInstalled;
+    } catch (error) {
+      tapInstalled = false;
+      tapEnabled = false;
+      tappedFetch = null;
+      console.warn('[OpenCode Minimap] Не удалось установить fetch tap:', error);
+    }
   };
 
   installFetchTap();
@@ -849,16 +880,9 @@
   const isOpenCodePage = () =>
     Boolean(document.getElementById('oc-theme-preload-script')) ||
     Boolean(document.querySelector('[data-opencode-mounted]')) ||
-    (document.documentElement.dataset.theme || '').startsWith('oc-') ||
-    /\bOpenCode\b/i.test(document.title);
+    (document.documentElement.dataset.theme || '').startsWith('oc-');
 
-  const boot = () => {
-    if (!isOpenCodePage()) {
-      // Не OpenCode — возвращаем нативный fetch и полностью выходим
-      window.fetch = nativeFetch;
-      return;
-    }
-
+  const bootUi = () => {
     // --- Стили ---
     const style = document.createElement('style');
     style.id = 'oc-qnav-styles';
@@ -2045,6 +2069,82 @@
 
     syncTheme();
     scheduleRescan(250);
+  };
+
+  let uiStarted = false;
+  let confirmTimer = 0;
+
+  const stopTapAndClear = () => {
+    if (confirmTimer) {
+      clearTimeout(confirmTimer);
+      confirmTimer = 0;
+    }
+
+    scriptEnabled = false;
+    tapEnabled = false;
+    tapInstalled = false;
+
+    sessionStore.clear();
+    sessionReverts.clear();
+    pendingAssistants.clear();
+    dirtySessions.clear();
+    apiMetaByBase.clear();
+    sessionApiBase.clear();
+    sessionMetaByKey.clear();
+    dataUpdateSuppression = 0;
+    dataUpdatePending = false;
+
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = 0;
+    }
+
+    if (nativeFetch && window.fetch === tappedFetch) {
+      try {
+        window.fetch = nativeFetch;
+      } catch { /* ignore */ }
+    }
+    tappedFetch = null;
+  };
+
+  const startUiOnce = () => {
+    if (uiStarted) return;
+    uiStarted = true;
+    if (confirmTimer) {
+      clearTimeout(confirmTimer);
+      confirmTimer = 0;
+    }
+
+    scriptEnabled = true;
+    if (tapInstalled) tapEnabled = true;
+    schedulePersist();
+    bootUi();
+  };
+
+  const confirmOpenCode = () => {
+    if (!isOpenCodePage()) return false;
+    startUiOnce();
+    return true;
+  };
+
+  const boot = () => {
+    if (confirmOpenCode()) return;
+
+    let attempts = 0;
+    const retry = () => {
+      if (uiStarted) return;
+      if (confirmOpenCode()) return;
+
+      if (isLikelyOpenCodeRoute() && attempts < 12) {
+        attempts += 1;
+        confirmTimer = setTimeout(retry, 250);
+        return;
+      }
+
+      stopTapAndClear();
+    };
+
+    retry();
   };
 
   if (document.readyState === 'loading') {
