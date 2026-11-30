@@ -39,6 +39,44 @@
     maxSerializedChars: 2_000_000
   };
 
+  const SCRIPT_VERSION = '2.1.0';
+
+  const SELECTORS = {
+    viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
+    viewportFallback: [
+      '[data-slot="session-timeline-scroll"] > .scroll-view__viewport',
+      '[data-slot="session-timeline-scroll"] > [data-scrollable]'
+    ],
+    timeline: '[data-timeline-virtual-content]',
+    rowWrapper: '[data-timeline-key]',
+    message: '[data-message-id]',
+    index: '[data-index]',
+    userText: [
+      '[data-slot="user-message-text"]',
+      '[data-slot="user-message-content"]',
+      '[data-slot="text-part-body"]'
+    ],
+    assistantText: '[data-slot="text-part-body"]',
+    userMessageContainer: '[data-component="user-message"]',
+    sessionTurnMessage: '[data-slot="session-turn-message-container"]',
+    sessionTitle: '[data-session-title]',
+    composer: '[data-component="session-composer-dock"]',
+    bottomSpacer: '[data-timeline-row="bottom-spacer"]'
+  };
+
+  const ROW_TYPES = {
+    user: new Set(['UserMessage']),
+    assistant: new Set(['AssistantPart']),
+    highlight: new Set(['Thinking', 'Error', 'Retry', 'TurnDivider']),
+    ignored: new Set(['Shell', 'Notice', 'TurnGap', 'TurnDiff', 'Activity', 'CompactionQueued', 'bottom-spacer'])
+  };
+
+  const isKnownRowType = (rowType) =>
+    ROW_TYPES.user.has(rowType) ||
+    ROW_TYPES.assistant.has(rowType) ||
+    ROW_TYPES.highlight.has(rowType) ||
+    ROW_TYPES.ignored.has(rowType);
+
   // --- Хранилище (в памяти + localStorage) ---
   const STORAGE_TURNS_KEY = 'oc-qnav-turns-v2';
   const STORAGE_BOOKMARKS_KEY = 'oc-qnav-bookmarks-v2';
@@ -1197,43 +1235,51 @@
     };
 
     // --- Поиск виртуального вьюпорта OpenCode ---
+    const isUsableViewport = (el) => {
+      if (!el || !el.isConnected) return false;
+      if (el.getClientRects().length === 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 40 || rect.width <= 80) return false;
+      return el.clientHeight > 0 && el.scrollHeight >= el.clientHeight;
+    };
+
     const findViewport = () => {
-      const el =
-        document.querySelector('[data-slot="session-timeline-scroll"] .scroll-view__viewport[data-scrollable]') ||
-        document.querySelector('[data-slot="session-timeline-scroll"] [data-scrollable]');
-      if (!el || el.offsetParent === null) return null;
-      const r = el.getBoundingClientRect();
-      return r.height > 40 && r.width > 80 ? el : null;
+      const exact = document.querySelector(SELECTORS.viewport);
+      if (isUsableViewport(exact)) return exact;
+
+      for (const selector of SELECTORS.viewportFallback) {
+        for (const el of document.querySelectorAll(selector)) {
+          if (isUsableViewport(el)) return el;
+        }
+      }
+      return null;
     };
 
     const getVirtualRows = () => {
-      const container = document.querySelector('[data-timeline-virtual-content]');
+      const container = document.querySelector(SELECTORS.timeline);
       if (!container) return [];
       const rows = [];
-      const wrappers = container.querySelectorAll('[data-timeline-key]');
+      const wrappers = container.querySelectorAll(SELECTORS.rowWrapper);
 
       for (const wrapper of wrappers) {
         const key = wrapper.dataset.timelineKey || '';
-        const msgEl = wrapper.querySelector('[data-message-id]');
+        const msgEl = wrapper.querySelector(SELECTORS.message);
         if (!msgEl) continue;
 
         const msgId = msgEl.dataset.messageId;
         const rowType = msgEl.dataset.timelineRow || '';
-        const indexEl = wrapper.querySelector('[data-index]');
+        const indexEl = wrapper.querySelector(SELECTORS.index);
         const rowIndex = indexEl ? Number(indexEl.dataset.index) : null;
         const top = parseFloat(wrapper.style.top);
 
-        const isUser = rowType === 'UserMessage' || key.startsWith('user-message:');
+        const isUser = ROW_TYPES.user.has(rowType) || key.startsWith('user-message:');
         const isAssistant =
-          rowType === 'AssistantPart' || key.startsWith('assistant-part:');
+          ROW_TYPES.assistant.has(rowType) || key.startsWith('assistant-part:');
 
         const isTurnPart =
           isUser ||
           isAssistant ||
-          rowType === 'Thinking' ||
-          rowType === 'Error' ||
-          rowType === 'Retry' ||
-          rowType === 'TurnDivider' ||
+          ROW_TYPES.highlight.has(rowType) ||
           key.startsWith('thinking:') ||
           key.startsWith('error:') ||
           key.startsWith('retry:') ||
@@ -1260,10 +1306,11 @@
 
     // Аккуратное извлечение текста промпта без бейджей модели/статуса
     const extractUserTextFromRow = (msgEl) => {
-      const direct =
-        msgEl.querySelector('[data-slot="user-message-text"]') ||
-        msgEl.querySelector('[data-slot="user-message-content"]') ||
-        msgEl.querySelector('[data-slot="text-part-body"]');
+      let direct = null;
+      for (const selector of SELECTORS.userText) {
+        direct = msgEl.querySelector(selector);
+        if (direct) break;
+      }
 
       if (direct) {
         const t = cleanText(direct.textContent, CONFIG.userPreviewLimit);
@@ -1271,8 +1318,8 @@
       }
 
       const container =
-        msgEl.querySelector('[data-component="user-message"]') ||
-        msgEl.querySelector('[data-slot="session-turn-message-container"]') ||
+        msgEl.querySelector(SELECTORS.userMessageContainer) ||
+        msgEl.querySelector(SELECTORS.sessionTurnMessage) ||
         msgEl;
 
       const clone = container.cloneNode(true);
@@ -1284,7 +1331,7 @@
     };
 
     const extractAssistantTextFromRow = (msgEl) => {
-      const body = msgEl.querySelector('[data-slot="text-part-body"]');
+      const body = msgEl.querySelector(SELECTORS.assistantText);
       if (!body) return '';
       return cleanText(body.textContent, CONFIG.assistantPreviewLimit);
     };
@@ -1677,7 +1724,7 @@
     const flashElement = (el) => {
       if (!el || typeof el.animate !== 'function') return;
       if (prefersReducedMotion()) return;
-      const target = el.querySelector('[data-slot="session-turn-message-container"]') || el;
+      const target = el.querySelector(SELECTORS.sessionTurnMessage) || el;
       const isLight = document.documentElement.dataset.colorScheme === 'light';
       const tint = isLight ? 'rgba(37, 99, 235, 0.14)' : 'rgba(96, 165, 250, 0.16)';
       try {
@@ -1697,7 +1744,7 @@
       if (byId) return byId;
 
       return document.querySelector(
-        `[data-timeline-virtual-content] [data-message-id="${CSS.escape(id)}"]`
+        `${SELECTORS.timeline} [data-message-id="${CSS.escape(id)}"]`
       );
     };
 
@@ -1708,7 +1755,7 @@
         return;
       }
 
-      const container = document.querySelector('[data-timeline-virtual-content]');
+      const container = document.querySelector(SELECTORS.timeline);
       if (!container) return;
 
       let timer = 0;
@@ -1859,7 +1906,7 @@
     let textScanTimer = 0;
 
     const observeTimelineText = () => {
-      const timeline = document.querySelector('[data-timeline-virtual-content]');
+      const timeline = document.querySelector(SELECTORS.timeline);
       if (!timeline || timeline === timelineObserverTarget) return;
 
       timelineObserver?.disconnect();
@@ -1881,6 +1928,162 @@
 
     let lastRenderedSig = '';
 
+    // --- Независимый probe: только диагностика, DOM не чинит ---
+    let probeTimer = 0;
+    let probeTimerDue = Infinity;
+    let probeKey = '';
+    let probeRunCount = 0;
+    let probeWarned = false;
+    let probeInfoShown = false;
+    let probeEarlyScheduled = false;
+
+    const probeDetails = () => ({
+      scriptVersion: SCRIPT_VERSION,
+      href: location.href,
+      title: document.title
+    });
+
+    const warnProbe = (message, details = {}) => {
+      if (probeWarned) return;
+      probeWarned = true;
+      console.warn('[OpenCode Minimap] probe:', {
+        ...probeDetails(),
+        message,
+        missing: [],
+        ...details
+      });
+    };
+
+    const infoProbe = (message, details = {}) => {
+      if (probeInfoShown) return;
+      probeInfoShown = true;
+      console.info('[OpenCode Minimap] probe:', {
+        ...probeDetails(),
+        message,
+        ...details
+      });
+    };
+
+    const scheduleProbe = (delay = 2500) => {
+      if (probeWarned) return;
+      const due = Date.now() + delay;
+      if (probeTimer && probeTimerDue <= due) return;
+      if (probeTimer) clearTimeout(probeTimer);
+      probeTimerDue = due;
+      probeTimer = setTimeout(() => {
+        probeTimer = 0;
+        probeTimerDue = Infinity;
+        runProbe();
+      }, delay);
+    };
+
+    const resetProbe = () => {
+      const key = location.pathname;
+      if (key === probeKey) return;
+      probeKey = key;
+      probeRunCount = 0;
+      probeWarned = false;
+      probeInfoShown = false;
+      probeEarlyScheduled = false;
+      if (probeTimer) {
+        clearTimeout(probeTimer);
+        probeTimer = 0;
+        probeTimerDue = Infinity;
+      }
+      scheduleProbe(2500);
+    };
+
+    const maybeScheduleEarlyProbe = () => {
+      if (probeWarned || probeRunCount > 0 || probeEarlyScheduled) return;
+      const timeline = document.querySelector(SELECTORS.timeline);
+      if (!timeline || !timeline.querySelector(SELECTORS.rowWrapper)) return;
+      if (!findViewport()) return;
+      probeEarlyScheduled = true;
+      scheduleProbe(800);
+    };
+
+    const runProbe = () => {
+      if (!scriptEnabled || probeWarned || probeRunCount > 0) return;
+      probeRunCount += 1;
+
+      const viewport = findViewport();
+      const timeline = document.querySelector(SELECTORS.timeline);
+      const composer = document.querySelector(SELECTORS.composer);
+      const rowWrappers = timeline
+        ? [...timeline.querySelectorAll(SELECTORS.rowWrapper)]
+        : [];
+      const messages = timeline
+        ? [...timeline.querySelectorAll(SELECTORS.message)]
+        : [];
+      const realRowWrappers = rowWrappers.filter(
+        (wrapper) =>
+          !wrapper.matches(SELECTORS.bottomSpacer) &&
+          !wrapper.querySelector(SELECTORS.bottomSpacer)
+      );
+      const knownRows = messages.filter(
+        (el) => isKnownRowType(el.dataset.timelineRow || '')
+      ).length;
+      const bottomSpacer = timeline
+        ? Boolean(timeline.querySelector(SELECTORS.bottomSpacer))
+        : false;
+
+      const missing = [];
+      if (!viewport) missing.push('viewport');
+      if (!timeline) missing.push('timeline');
+
+      if (missing.length > 0) {
+        warnProbe('DOM anchors отсутствуют', {
+          missing,
+          composer: Boolean(composer),
+          bottomSpacer
+        });
+        return;
+      }
+
+      if (realRowWrappers.length > 0 && messages.length === 0) {
+        warnProbe('строки есть, но data-message-id не распознан', {
+          missing: ['data-message-id'],
+          rowWrappers: rowWrappers.length
+        });
+        return;
+      }
+
+      if (messages.length > 0 && rowWrappers.length === 0) {
+        warnProbe('сообщения есть, но data-timeline-key не распознан', {
+          missing: ['data-timeline-key'],
+          messages: messages.length
+        });
+        return;
+      }
+
+      if (rowWrappers.length > 0 && messages.length > 0 && knownRows === 0) {
+        warnProbe('строки есть, но data-timeline-row не распознан', {
+          missing: ['data-timeline-row'],
+          rowWrappers: rowWrappers.length,
+          messages: messages.length
+        });
+        return;
+      }
+
+      if (realRowWrappers.length === 0) {
+        if (composer && bottomSpacer) {
+          infoProbe('пустая сессия: строк нет, composer и bottom-spacer на месте');
+          return;
+        }
+        if (composer && !bottomSpacer) {
+          warnProbe('строк и bottom-spacer нет — row-селекторы или загрузка', {
+            missing: ['data-timeline-key', 'data-timeline-row', 'bottom-spacer'],
+            composer: true
+          });
+          return;
+        }
+      }
+
+      if (!composer) {
+        infoProbe('composer не найден: селектор мог измениться');
+      }
+    };
+
     const renderRail = () => {
       const sid = getSessionId();
       if (sid !== currentSessionId) {
@@ -1890,12 +2093,13 @@
         cursorTurnId = null;
         hidePopover();
         lastRenderedSig = '';
+        resetProbe();
       }
 
       const vp = findViewport();
       attachViewport(vp);
 
-      if (!vp) {
+      if (!vp || !document.querySelector(SELECTORS.timeline)) {
         root.style.display = 'none';
         hidePopover();
         return;
@@ -1904,6 +2108,7 @@
       scanMountedDom();
       observeTimelineText();
       tryHydrateFromApi(currentSessionId);
+      maybeScheduleEarlyProbe();
 
       // Запоминаем позицию рейла и hover до возможной перестройки.
       const railRect = rail.getBoundingClientRect();
@@ -2230,6 +2435,7 @@
     });
 
     syncTheme();
+    resetProbe();
     scheduleRescan(250);
   };
 
