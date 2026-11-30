@@ -166,6 +166,7 @@
   const trimTrailingSlash = (value) => (value.length > 1 ? value.replace(/\/+$/, '') : value);
 
   const normalizeBaseUrl = (value) => {
+    if (typeof value !== 'string' || !value) return null;
     try {
       const fallback = typeof location !== 'undefined' ? location.origin : 'http://localhost';
       const parsed = new URL(value, fallback);
