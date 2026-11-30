@@ -1201,6 +1201,7 @@
 
     // --- Состояние UI ---
     let currentSessionId = getSessionId();
+    let currentServerScope = getServerScope();
     let orderedTurns = [];
     let itemButtons = [];
     let viewport = null;
@@ -2102,10 +2103,12 @@
 
     const renderRail = () => {
       const sid = getSessionId();
-      if (sid !== currentSessionId) {
+      const scope = getServerScope();
+      if (sid !== currentSessionId || scope !== currentServerScope) {
         hashNavToken += 1;
         stopHashRetry();
         currentSessionId = sid;
+        currentServerScope = scope;
         cursorTurnId = null;
         hidePopover();
         lastRenderedSig = '';
