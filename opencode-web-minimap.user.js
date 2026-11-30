@@ -807,19 +807,23 @@
         const rowIndex = indexEl ? Number(indexEl.dataset.index) : null;
         const top = parseFloat(wrapper.style.top);
 
-        const isIgnored =
-          rowType === 'TurnGap' ||
-          rowType === 'Notice' ||
-          rowType === 'bottom-spacer' ||
-          key.startsWith('turn-gap:') ||
-          key.startsWith('notice:');
-
+        const isUser = rowType === 'UserMessage' || key.startsWith('user-message:');
         const isAssistant =
-          rowType === 'AssistantPart' ||
-          key.startsWith('assistant-part:') ||
-          Boolean(msgEl.querySelector('[data-slot="session-turn-assistant-content"]'));
+          rowType === 'AssistantPart' || key.startsWith('assistant-part:');
 
-        const isUser = !isIgnored && !isAssistant;
+        const isTurnPart =
+          isUser ||
+          isAssistant ||
+          rowType === 'Thinking' ||
+          rowType === 'Error' ||
+          rowType === 'Retry' ||
+          rowType === 'TurnDivider' ||
+          key.startsWith('thinking:') ||
+          key.startsWith('error:') ||
+          key.startsWith('retry:') ||
+          key.startsWith('turn-divider:');
+
+        const isIgnored = !isTurnPart;
 
         rows.push({
           wrapper,
@@ -885,13 +889,14 @@
             changed = true;
           }
         } else if (row.isAssistant) {
-          const assistantText = extractAssistantTextFromRow(row.msgEl);
           const existing = getSessionMap(currentSessionId).get(row.msgId);
-          // Обновляем превью ответа у уже известного хода (или создаём при наличии текста)
-          if (existing) {
-            if (assistantText && upsertTurn(currentSessionId, row.msgId, { assistantText })) {
-              changed = true;
-            }
+          if (!existing) continue;
+
+          const assistantText = extractAssistantTextFromRow(row.msgEl);
+          // assistantSeq/assistantCompleted не передаём: upsertTurn сам решит,
+          // можно ли обновить превью (финальный API-текст имеет приоритет).
+          if (assistantText && upsertTurn(currentSessionId, row.msgId, { assistantText })) {
+            changed = true;
           }
         }
       }
