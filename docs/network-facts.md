@@ -37,7 +37,7 @@ Authorization: Basic <redacted>
 - Приоритет должен быть у base, реально увиденного fetch-tap; decoded origin — fallback.
 - `baseUrl` нужно хранить целиком, включая path-префикс; `new URL(value).origin` отрезает path и не подходит как единственный идентификатор.
 - `Authorization` можно запоминать только для текущего `serverScope`/base и отправлять только на observed/resolved base текущего сервера, не на fallback-кандидаты.
-- Directory из `session.get` нужно сохранять по ключу с base ответа, иначе при смене base/сервера можно подставить чужую directory.
+- Directory из `session.get` нужно сохранять по ключу с base ответа, иначе при смене base/сервера можно подставить чужую directory. В P0-2 это реализовано; в 2.1.0 `applySessionMeta` сохранял только `revert`.
 
 ## Не проверено
 
