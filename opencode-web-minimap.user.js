@@ -158,13 +158,22 @@
     return map;
   };
 
+  const dirtySessions = new Set();
   let persistTimer = 0;
-  const schedulePersist = (sessionId) => {
-    clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
+
+  const flushPersist = () => {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = 0;
+    }
+    if (dirtySessions.size === 0) return;
+
+    const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+
+    for (const sessionId of dirtySessions) {
       const map = sessionStore.get(sessionId);
-      if (!map) return;
-      const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+      if (!map) continue;
+
       all[sessionId] = {
         updatedAt: Date.now(),
         items: [...map.values()].map((t) => ({
@@ -180,16 +189,26 @@
           assistantFromApi: Boolean(t.assistantFromApi)
         }))
       };
-      // Ограничиваем число сохранённых сессий (LRU)
-      const keys = Object.keys(all);
-      if (keys.length > CONFIG.maxCachedSessions) {
-        keys
-          .sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0))
-          .slice(0, keys.length - CONFIG.maxCachedSessions)
-          .forEach((k) => delete all[k]);
-      }
-      writeJsonStorage(STORAGE_TURNS_KEY, all);
-    }, 450);
+    }
+
+    dirtySessions.clear();
+
+    // Ограничиваем число сохранённых сессий (LRU)
+    const keys = Object.keys(all);
+    if (keys.length > CONFIG.maxCachedSessions) {
+      keys
+        .sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0))
+        .slice(0, keys.length - CONFIG.maxCachedSessions)
+        .forEach((k) => delete all[k]);
+    }
+
+    writeJsonStorage(STORAGE_TURNS_KEY, all);
+  };
+
+  const schedulePersist = (sessionId) => {
+    if (sessionId) dirtySessions.add(sessionId);
+    if (persistTimer) return;
+    persistTimer = setTimeout(flushPersist, 450);
   };
 
   const upsertTurn = (sessionId, id, patch) => {
@@ -1568,6 +1587,11 @@
     wrapHistory('pushState');
     wrapHistory('replaceState');
     window.addEventListener('popstate', () => scheduleRescan(120));
+
+    window.addEventListener('pagehide', flushPersist);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPersist();
+    });
 
     syncTheme();
     scheduleRescan(250);
