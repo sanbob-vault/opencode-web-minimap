@@ -201,54 +201,223 @@
     return chunks.join(' ');
   };
 
-  const ingestApiMessages = (fallbackSessionId, payload) => {
-    const list = Array.isArray(payload)
-      ? payload
-      : Array.isArray(payload?.data)
-        ? payload.data
-        : Array.isArray(payload?.messages)
-          ? payload.messages
-          : null;
+  const extractContentText = (content) => {
+    if (!Array.isArray(content)) return '';
+    const chunks = [];
+    for (const part of content) {
+      if (
+        part?.type === 'text' &&
+        !part.synthetic &&
+        !part.ignored &&
+        typeof part.text === 'string'
+      ) {
+        const text = part.text.trim();
+        if (text) chunks.push(text);
+      }
+    }
+    return chunks.join(' ');
+  };
 
-    if (!list || list.length === 0) return;
+  const getApiList = (payload) => {
+    if (Array.isArray(payload)) return payload;
+    if (Array.isArray(payload?.data)) return payload.data;
+    if (Array.isArray(payload?.messages)) return payload.messages;
+    if (payload?.data && typeof payload.data === 'object') return [payload.data];
+    return null;
+  };
+
+  const parseApiItem = (item) => {
+    if (!item || typeof item !== 'object') return null;
+
+    const info = item.info && typeof item.info === 'object' ? item.info : item;
+    if (typeof info.id !== 'string') return null;
+
+    const created = Number.isFinite(info.time?.created) ? info.time.created : null;
+    const completed = Number.isFinite(info.time?.completed) ? info.time.completed : null;
+
+    // v1
+    if (info.role === 'user' || info.role === 'assistant') {
+      const parts =
+        Array.isArray(item.parts) && item.parts.length > 0
+          ? item.parts
+          : info.parts;
+      return {
+        kind: info.role,
+        id: info.id,
+        parentID: info.parentID || info.parentId || null,
+        sessionID: info.sessionID || info.sessionId || null,
+        text: extractPartsText(parts),
+        created,
+        completed
+      };
+    }
+
+    // v2
+    if (info.type === 'user') {
+      return {
+        kind: 'user',
+        id: info.id,
+        parentID: null,
+        sessionID: info.sessionID || null,
+        text: typeof info.text === 'string' ? info.text.trim() : '',
+        created,
+        completed: null
+      };
+    }
+
+    if (info.type === 'assistant') {
+      return {
+        kind: 'assistant',
+        id: info.id,
+        parentID: info.parentID || null,
+        sessionID: info.sessionID || null,
+        text: extractContentText(info.content),
+        created,
+        completed
+      };
+    }
+
+    // synthetic, idle, model-switched, agent-switched, compaction и прочее — не ходы
+    return null;
+  };
+
+  const findPrecedingUserId = (sessionId, created) => {
+    if (!Number.isFinite(created)) return null;
+    let best = null;
+    for (const turn of getSessionMap(sessionId).values()) {
+      if (!Number.isFinite(turn.seq) || turn.seq > created) continue;
+      if (!best || turn.seq > best.seq) best = turn;
+    }
+    return best?.id ?? null;
+  };
+
+  // assistant мог прийти раньше user (многостраничный desc, live fetch).
+  // Держим его до появления подходящего user.
+  const pendingAssistants = new Map(); // sessionId -> Map<assistantId, { text, seq, completed, parentID }>
+
+  const rememberPendingAssistant = (sessionId, message) => {
+    if (!Number.isFinite(message.created)) return false;
+    let pending = pendingAssistants.get(sessionId);
+    if (!pending) {
+      pending = new Map();
+      pendingAssistants.set(sessionId, pending);
+    }
+
+    const prev = pending.get(message.id);
+    if (prev) {
+      const text = message.text || prev.text;
+      const completed = message.completed ?? prev.completed;
+      const parentID = message.parentID || prev.parentID;
+      if (
+        text === prev.text &&
+        completed === prev.completed &&
+        parentID === prev.parentID
+      ) {
+        return false;
+      }
+      pending.set(message.id, { text, seq: message.created, completed, parentID });
+      return true;
+    }
+
+    pending.set(message.id, {
+      text: message.text,
+      seq: message.created,
+      completed: message.completed,
+      parentID: message.parentID || null
+    });
+    return true;
+  };
+
+  const resolvePendingAssistants = (sessionId) => {
+    const pending = pendingAssistants.get(sessionId);
+    if (!pending || pending.size === 0) return false;
+
+    const map = getSessionMap(sessionId);
+    let changed = false;
+
+    for (const [assistantId, item] of pending) {
+      const parentId = item.parentID || findPrecedingUserId(sessionId, item.seq);
+      if (!parentId || !map.has(parentId)) continue;
+
+      if (upsertTurn(sessionId, parentId, {
+        assistantText: item.text,
+        assistantSeq: item.seq,
+        assistantCompleted: item.completed,
+        fromApi: true
+      })) {
+        changed = true;
+      }
+
+      pending.delete(assistantId);
+    }
+
+    if (pending.size === 0) pendingAssistants.delete(sessionId);
+    return changed;
+  };
+
+  const ingestApiMessages = (fallbackSessionId, payload) => {
+    const list = getApiList(payload);
+    if (!list || list.length === 0) return false;
+
+    const parsed = list
+      .map(parseApiItem)
+      .filter(Boolean)
+      .sort((a, b) => (a.created ?? Infinity) - (b.created ?? Infinity));
 
     let anyChange = false;
-    let userCounter = 0;
-    let lastUserId = null;
+    const lastUserIds = new Map();
+    const touchedSessions = new Set();
 
-    for (const item of list) {
-      const info = item?.info && typeof item.info === 'object' ? item.info : item;
-      if (!info || typeof info.id !== 'string' || !info.role) continue;
+    for (const message of parsed) {
+      const sid = message.sessionID || fallbackSessionId;
+      touchedSessions.add(sid);
 
-      const sid = info.sessionID || info.sessionId || fallbackSessionId;
-      const text = extractPartsText(item.parts || info.parts);
-
-      if (info.role === 'user') {
-        lastUserId = info.id;
-        if (upsertTurn(sid, info.id, {
-          apiIndex: userCounter++,
-          userText: text || '(без текста)',
+      if (message.kind === 'user') {
+        lastUserIds.set(sid, message.id);
+        if (upsertTurn(sid, message.id, {
+          seq: message.created,
+          userText: message.text || '(без текста)',
           fromApi: true
         })) {
           anyChange = true;
         }
-      } else if (info.role === 'assistant') {
-        const parentId = info.parentID || info.parentId || lastUserId;
-        if (parentId && text) {
-          const existing = getSessionMap(sid).get(parentId);
-          // Сохраняем наиболее информативный фрагмент ответа (обычно итоговый текст)
-          if (!existing?.assistantText || text.length > existing.assistantText.length) {
-            if (upsertTurn(sid, parentId, { assistantText: text, fromApi: true })) {
-              anyChange = true;
-            }
-          }
-        }
+
+        // Этот user мог закрыть assistant, который пришёл на предыдущей странице
+        if (resolvePendingAssistants(sid)) anyChange = true;
+        continue;
       }
+
+      if (message.kind !== 'assistant' || !message.text) continue;
+
+      const parentId = message.parentID
+        || lastUserIds.get(sid)
+        || findPrecedingUserId(sid, message.created);
+
+      // Не создаём фантомный ход из assistant, если user ещё не загружен.
+      if (!parentId || !getSessionMap(sid).has(parentId)) {
+        rememberPendingAssistant(sid, message);
+        continue;
+      }
+
+      if (upsertTurn(sid, parentId, {
+        assistantText: message.text,
+        assistantSeq: message.created,
+        assistantCompleted: message.completed,
+        fromApi: true
+      })) {
+        anyChange = true;
+      }
+    }
+
+    for (const sid of touchedSessions) {
+      if (resolvePendingAssistants(sid)) anyChange = true;
     }
 
     if (anyChange && typeof onDataUpdated === 'function') {
       onDataUpdated();
     }
+
+    return anyChange;
   };
 
   // --- Пассивный перехват window.fetch (до загрузки SPA) ---
