@@ -38,6 +38,8 @@
 
   /** @type {Map<string, Map<string, any>>} sessionId -> Map<msgId, turnObj> */
   const sessionStore = new Map();
+  /** @type {Map<string, string>} sessionId -> revert messageID (всё, что >= него, скрыто приложением) */
+  const sessionReverts = new Map();
   let lastApiMeta = { origin: null, directory: null, apiPrefix: null, auth: null };
   let onDataUpdated = null;
   let dataUpdateSuppression = 0;
@@ -58,6 +60,34 @@
       dataUpdatePending = false;
       if (typeof onDataUpdated === 'function') onDataUpdated();
     }
+  };
+
+  const applySessionMeta = (sessionId, payload) => {
+    if (!sessionId?.startsWith('ses_')) return false;
+
+    const meta = payload?.data && typeof payload.data === 'object'
+      ? payload.data
+      : payload?.info && typeof payload.info === 'object'
+        ? payload.info
+        : payload;
+    if (!meta || typeof meta !== 'object') return false;
+
+    const metaId = meta.id || meta.sessionID || meta.sessionId;
+    if (metaId && metaId !== sessionId) return false;
+
+    const revertId = meta.revert?.messageID || meta.revert?.messageId || null;
+    const previous = sessionReverts.get(sessionId) || null;
+    if (previous === revertId) return false;
+
+    if (revertId) sessionReverts.set(sessionId, revertId);
+    else sessionReverts.delete(sessionId);
+    return true;
+  };
+
+  const isRevertedTurn = (sessionId, messageId) => {
+    const revertId = sessionReverts.get(sessionId);
+    // ID сообщений OpenCode лексикографически упорядочены по времени.
+    return Boolean(revertId && messageId >= revertId);
   };
 
   const cleanText = (str, limit = 0) => {
@@ -531,6 +561,22 @@
           if (!ct.includes('json')) return;
           res.clone().json().then((data) => ingestApiMessages(sid, data)).catch(() => {});
         }).catch(() => {});
+      }
+
+      // Метаданные сессии: revert.messageID скрывает часть истории от приложения.
+      const sessionMatch = urlStr.match(/\/session\/([^/?#]+)(?:[?#]|$)/);
+      if (sessionMatch) {
+        const sid = decodeURIComponent(sessionMatch[1]);
+        if (sid.startsWith('ses_')) {
+          promise.then((res) => {
+            if (!res || !res.ok) return;
+            const ct = res.headers?.get('content-type') || '';
+            if (!ct.includes('json')) return;
+            res.clone().json().then((data) => {
+              if (applySessionMeta(sid, data)) notifyDataUpdated();
+            }).catch(() => {});
+          }).catch(() => {});
+        }
       }
 
       return promise;
@@ -1061,7 +1107,9 @@
     // --- Сортировка ходов в хронологическом порядке ---
     const getOrderedTurns = () => {
       const map = getSessionMap(currentSessionId);
-      const list = [...map.values()].filter((t) => t.userText || Number.isFinite(t.seq));
+      const list = [...map.values()].filter(
+        (t) => (t.userText || Number.isFinite(t.seq)) && !isRevertedTurn(currentSessionId, t.id)
+      );
 
       // Детерминированный порядок: API-ходы с seq идут по времени; ходы без seq
       // (старый кэш/DOM-only) — по rowIndex/top. Смешивать seq и rowIndex
