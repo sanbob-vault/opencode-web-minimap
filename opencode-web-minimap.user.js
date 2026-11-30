@@ -32,6 +32,13 @@
   const REST_WIDTH = 12;
   const BOOKMARK_REST_WIDTH = 16;
 
+  const STORAGE_CONFIG = {
+    maxTurnsPerSession: 150,
+    userPreviewLimit: 120,
+    assistantPreviewLimit: 160,
+    maxSerializedChars: 2_000_000
+  };
+
   // --- Хранилище (в памяти + localStorage) ---
   const STORAGE_TURNS_KEY = 'oc-qnav-turns-v2';
   const STORAGE_BOOKMARKS_KEY = 'oc-qnav-bookmarks-v2';
@@ -125,7 +132,10 @@
   const writeJsonStorage = (key, value) => {
     try {
       localStorage.setItem(key, JSON.stringify(value));
-    } catch { /* ignore quota */ }
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const getSessionMap = (sessionId) => {
@@ -169,32 +179,56 @@
     if (dirtySessions.size === 0) return;
 
     const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+    const bookmarkAll = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
 
     for (const sessionId of dirtySessions) {
       const map = sessionStore.get(sessionId);
       if (!map) continue;
 
+      const bookmarkSet = new Set(
+        Array.isArray(bookmarkAll[sessionId]) ? bookmarkAll[sessionId] : []
+      );
+
+      // Сначала самые новые по seq; ходы без seq — в начале и вытесняются первыми,
+      // если только на них нет закладки.
+      const sorted = [...map.values()].sort((a, b) => {
+        const aSeq = Number.isFinite(a.seq) ? a.seq : -Infinity;
+        const bSeq = Number.isFinite(b.seq) ? b.seq : -Infinity;
+        if (aSeq !== bSeq) return aSeq - bSeq;
+        return String(a.id).localeCompare(String(b.id));
+      });
+
+      const newest = sorted.slice(-STORAGE_CONFIG.maxTurnsPerSession);
+      const keptIds = new Set(newest.map((t) => t.id));
+      const bookmarked = sorted.filter(
+        (t) => bookmarkSet.has(t.id) && !keptIds.has(t.id)
+      );
+
       all[sessionId] = {
         updatedAt: Date.now(),
-        items: [...map.values()].map((t) => ({
-          id: t.id,
-          seq: t.seq ?? null,
-          assistantSeq: t.assistantSeq ?? null,
-          assistantCompleted: t.assistantCompleted ?? null,
-          rowIndex: t.rowIndex ?? null,
-          top: t.top ?? null,
-          userText: t.userText || '',
-          assistantText: t.assistantText || '',
-          fromApi: Boolean(t.fromApi),
-          assistantFromApi: Boolean(t.assistantFromApi)
-        }))
+        items: [...bookmarked, ...newest].map((t) => {
+          const hasSeq = Number.isFinite(t.seq);
+          return {
+            id: t.id,
+            seq: t.seq ?? null,
+            assistantSeq: t.assistantSeq ?? null,
+            assistantCompleted: t.assistantCompleted ?? null,
+            // top/rowIndex зависят от layout; при наличии seq они не нужны.
+            rowIndex: hasSeq ? null : (t.rowIndex ?? null),
+            top: hasSeq ? null : (t.top ?? null),
+            userText: cleanText(t.userText || '', STORAGE_CONFIG.userPreviewLimit),
+            assistantText: cleanText(t.assistantText || '', STORAGE_CONFIG.assistantPreviewLimit),
+            fromApi: Boolean(t.fromApi),
+            assistantFromApi: Boolean(t.assistantFromApi)
+          };
+        })
       };
     }
 
     dirtySessions.clear();
 
     // Ограничиваем число сохранённых сессий (LRU)
-    const keys = Object.keys(all);
+    let keys = Object.keys(all);
     if (keys.length > CONFIG.maxCachedSessions) {
       keys
         .sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0))
@@ -202,7 +236,31 @@
         .forEach((k) => delete all[k]);
     }
 
-    writeJsonStorage(STORAGE_TURNS_KEY, all);
+    // Ограничение по размеру: вытесняем самые старые сессии, пока не влезаем.
+    let serialized = JSON.stringify(all);
+    if (serialized.length > STORAGE_CONFIG.maxSerializedChars) {
+      keys = Object.keys(all).sort(
+        (a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0)
+      );
+      while (serialized.length > STORAGE_CONFIG.maxSerializedChars && keys.length > 1) {
+        delete all[keys.shift()];
+        serialized = JSON.stringify(all);
+      }
+    }
+
+    if (writeJsonStorage(STORAGE_TURNS_KEY, all)) return;
+
+    // Квота всё ещё превышена — удаляем старые сессии по одной и пробуем снова.
+    const retryKeys = Object.keys(all).sort(
+      (a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0)
+    );
+    for (const key of retryKeys) {
+      if (Object.keys(all).length <= 1) break;
+      delete all[key];
+      if (writeJsonStorage(STORAGE_TURNS_KEY, all)) return;
+    }
+
+    console.warn('[OpenCode Minimap] Не удалось сохранить историю: превышена квота localStorage');
   };
 
   const schedulePersist = (sessionId) => {
@@ -882,7 +940,9 @@
 
       const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
       all[currentSessionId] = [...set];
-      writeJsonStorage(STORAGE_BOOKMARKS_KEY, all);
+      if (!writeJsonStorage(STORAGE_BOOKMARKS_KEY, all)) {
+        console.warn('[OpenCode Minimap] Не удалось сохранить закладки: превышена квота localStorage');
+      }
 
       return set.has(msgId);
     };
