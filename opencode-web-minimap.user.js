@@ -858,18 +858,32 @@
     const HYDRATION_COOLDOWN_MS = 30000;
 
     // --- Закладки ---
+    let bookmarksSessionId = null;
+    let bookmarksCache = new Set();
+
     const getBookmarks = () => {
+      if (bookmarksSessionId === currentSessionId) return bookmarksCache;
+
       const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
-      return new Set(Array.isArray(all[currentSessionId]) ? all[currentSessionId] : []);
+      bookmarksCache = new Set(
+        Array.isArray(all[currentSessionId]) ? all[currentSessionId] : []
+      );
+      bookmarksSessionId = currentSessionId;
+      return bookmarksCache;
     };
 
     const toggleBookmark = (msgId) => {
-      const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
-      const set = new Set(Array.isArray(all[currentSessionId]) ? all[currentSessionId] : []);
+      const set = new Set(getBookmarks());
       if (set.has(msgId)) set.delete(msgId);
       else set.add(msgId);
+
+      bookmarksCache = set;
+      bookmarksSessionId = currentSessionId;
+
+      const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
       all[currentSessionId] = [...set];
       writeJsonStorage(STORAGE_BOOKMARKS_KEY, all);
+
       return set.has(msgId);
     };
 
@@ -1232,9 +1246,11 @@
     };
 
     const onViewportScroll = () => {
-      if (!rafScroll) rafScroll = requestAnimationFrame(() => {
-        scanMountedDom();
+      if (rafScroll) return;
+      rafScroll = requestAnimationFrame(() => {
+        rafScroll = 0;
         updateActiveTicks();
+        scheduleScan(140);
       });
     };
 
@@ -1595,6 +1611,28 @@
       rescanTimer = setTimeout(renderRail, delay);
     };
 
+    let scanTimer = 0;
+    const scheduleScan = (delay = 160) => {
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(() => {
+        const beforeIds = orderedTurns.map((t) => t.id).join('|');
+        if (!scanMountedDom()) {
+          updateActiveTicks();
+          return;
+        }
+
+        orderedTurns = getOrderedTurns();
+        const afterIds = orderedTurns.map((t) => t.id).join('|');
+        if (beforeIds !== afterIds) {
+          scheduleRescan(0);
+          return;
+        }
+
+        refreshPopover();
+        updateActiveTicks();
+      }, delay);
+    };
+
     onDataUpdated = () => scheduleRescan(60);
 
     // --- События виджета ---
@@ -1619,6 +1657,14 @@
     });
 
     window.addEventListener('resize', positionRail, { passive: true });
+
+    window.addEventListener('storage', (e) => {
+      if (e.key !== STORAGE_BOOKMARKS_KEY) return;
+      bookmarksSessionId = null;
+      bookmarksCache = new Set();
+      updateWave();
+      refreshPopover();
+    });
 
     const isEditableTarget = (target) =>
       target instanceof HTMLElement &&
