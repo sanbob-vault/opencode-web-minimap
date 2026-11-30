@@ -20,6 +20,9 @@
     offsetX: 4,              // отступ от края чата (4px аккуратно ложится в левый gutter)
     minMessages: 1,          // минимум сообщений для показа шкалы
     enableHotkeys: true,     // Alt + ArrowUp / Alt + ArrowDown
+    nativeHashNavigation: true, // использовать #message-<id> и навигацию приложения
+    hashRetryMs: 300,        // пауза перед проверкой/повтором hash-перехода
+    hashRetryAttempts: 3,    // сколько раз повторить, если приложение сбросило hash
     scrollTopMargin: 24,     // отступ сверху при прокрутке к сообщению (px)
     maxSeekSteps: 26,        // предохранитель от бесконечного поиска
     maxCachedSessions: 30,   // максимум сессий в localStorage
@@ -1253,6 +1256,110 @@
       } catch { /* ignore */ }
     };
 
+    // --- Нативная hash-навигация: приложение само обрабатывает #message-<id> ---
+    const findTurnRow = (id) => {
+      const byId = document.getElementById(`message-${id}`);
+      if (byId) return byId;
+
+      return document.querySelector(
+        `[data-timeline-virtual-content] [data-message-id="${CSS.escape(id)}"]`
+      );
+    };
+
+    const flashWhenMounted = (id, timeoutMs = 2500) => {
+      const immediate = findTurnRow(id);
+      if (immediate) {
+        flashElement(immediate);
+        return;
+      }
+
+      const container = document.querySelector('[data-timeline-virtual-content]');
+      if (!container) return;
+
+      let timer = 0;
+      const observer = new MutationObserver(() => {
+        const row = findTurnRow(id);
+        if (!row) return;
+        observer.disconnect();
+        clearTimeout(timer);
+        flashElement(row);
+      });
+
+      observer.observe(container, { childList: true, subtree: true });
+      timer = setTimeout(() => observer.disconnect(), timeoutMs);
+    };
+
+    const setMessageHash = (hash) => {
+      if (location.hash === hash) {
+        // Повторный клик по тому же тику: location.hash = hash не даст popstate.
+        // Сначала очищаем hash и уведомляем роутер, затем ставим снова.
+        history.replaceState(history.state, '', location.pathname + location.search);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+
+        requestAnimationFrame(() => {
+          location.hash = hash;
+        });
+        return;
+      }
+
+      location.hash = hash;
+    };
+
+    let hashNavToken = 0;
+
+    const navigateToTurn = (turnOrIndex) => {
+      const index = typeof turnOrIndex === 'number'
+        ? turnOrIndex
+        : orderedTurns.indexOf(turnOrIndex);
+      const turn = typeof turnOrIndex === 'number'
+        ? orderedTurns[turnOrIndex]
+        : turnOrIndex;
+
+      if (!turn?.id) return;
+
+      if (!CONFIG.nativeHashNavigation) {
+        if (index >= 0) scrollToTurn(index);
+        return;
+      }
+
+      const hash = `#message-${turn.id}`;
+      const token = ++hashNavToken;
+      let attempts = 0;
+
+      const fallback = () => {
+        if (token !== hashNavToken) return;
+        if (index >= 0) scrollToTurn(index);
+      };
+
+      const verify = () => {
+        if (token !== hashNavToken) return;
+
+        // Приложение сбросило hash, пока догружало историю — повторяем.
+        if (location.hash !== hash) {
+          if (attempts++ < CONFIG.hashRetryAttempts) {
+            location.hash = hash;
+            setTimeout(verify, CONFIG.hashRetryMs);
+            return;
+          }
+          fallback();
+          return;
+        }
+
+        // Hash на месте; ждём, пока виртуализация смонтирует сообщение.
+        if (findTurnRow(turn.id)) return;
+
+        if (attempts++ < CONFIG.hashRetryAttempts) {
+          setTimeout(verify, CONFIG.hashRetryMs);
+          return;
+        }
+        fallback();
+      };
+
+      setMessageHash(hash);
+      flashWhenMounted(turn.id);
+      setTimeout(verify, CONFIG.hashRetryMs);
+    };
+
     // --- Ожидание отрисовки виртуального окна ---
     const waitForVirtualRender = (ms = 80) =>
       new Promise((resolve) => {
@@ -1531,7 +1638,7 @@
         btn.appendChild(bar);
 
         btn.addEventListener('mouseenter', () => showPopover(i));
-        btn.addEventListener('click', () => scrollToTurn(i));
+        btn.addEventListener('click', () => navigateToTurn(i));
 
         frag.appendChild(btn);
         return btn;
@@ -1557,7 +1664,7 @@
     popover.addEventListener('mouseleave', scheduleHide);
 
     popover.addEventListener('click', () => {
-      if (hoveredIndex >= 0) scrollToTurn(hoveredIndex);
+      if (hoveredIndex >= 0) navigateToTurn(hoveredIndex);
     });
 
     popBookmarkBtn.addEventListener('click', (e) => {
@@ -1584,7 +1691,7 @@
           : Math.max(0, cur - 1);
 
         e.preventDefault();
-        scrollToTurn(next);
+        navigateToTurn(next);
       });
     }
 
