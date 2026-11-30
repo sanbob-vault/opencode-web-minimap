@@ -950,6 +950,10 @@
       // Плановый retry (attempt > 0) не должен блокироваться собственным retryAt.
       if (attempt === 0 && failure?.retryAt > Date.now()) return;
 
+      // Pending из desc-страниц мог быть привязан к неверному user при переходе
+      // на asc-гидратацию. Asc-проход заново соберёт историю и разложит его сам.
+      pendingAssistants.delete(sessionId);
+
       hydrateInFlight.add(sessionId);
       dataUpdateSuppression += 1;
       let success = false;
