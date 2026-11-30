@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.0.0
+// @version      2.1.0
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @downloadURL  https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
 // @updateURL    https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
