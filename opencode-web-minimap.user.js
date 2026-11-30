@@ -1500,6 +1500,31 @@
       }
     };
 
+    let timelineObserver = null;
+    let timelineObserverTarget = null;
+    let textScanTimer = 0;
+
+    const observeTimelineText = () => {
+      const timeline = document.querySelector('[data-timeline-virtual-content]');
+      if (!timeline || timeline === timelineObserverTarget) return;
+
+      timelineObserver?.disconnect();
+      timelineObserverTarget = timeline;
+      timelineObserver = new MutationObserver(() => {
+        // Троттлинг: во время стриминга сканируем не чаще раза в 250 мс.
+        if (textScanTimer) return;
+        textScanTimer = setTimeout(() => {
+          textScanTimer = 0;
+          scheduleScan(0);
+        }, 250);
+      });
+      timelineObserver.observe(timeline, {
+        characterData: true,
+        childList: true,
+        subtree: true
+      });
+    };
+
     let lastRenderedSig = '';
 
     const renderRail = () => {
@@ -1522,6 +1547,7 @@
       }
 
       scanMountedDom();
+      observeTimelineText();
       tryHydrateFromApi(currentSessionId);
 
       // Запоминаем позицию рейла и hover до возможной перестройки.
