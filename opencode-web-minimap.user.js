@@ -681,6 +681,7 @@
 
       .oc-qnav-item {
         display: flex;
+        flex: 0 0 auto;
         align-items: center;
         height: var(--qnav-pitch, 13px);
         width: 32px;
@@ -844,6 +845,7 @@
     let itemButtons = [];
     let viewport = null;
     let hoveredIndex = -1;
+    let hoveredTurnId = null;
     let hideTimer = 0;
     let rescanTimer = 0;
     let rafScroll = 0;
@@ -1237,15 +1239,7 @@
     };
 
     // --- Поповер ---
-    const showPopover = (index) => {
-      clearTimeout(hideTimer);
-      hoveredIndex = index;
-      updateWave();
-
-      const turn = orderedTurns[index];
-      const btn = itemButtons[index];
-      if (!turn || !btn) return;
-
+    const renderPopoverContent = (turn, index) => {
       const isBookmarked = getBookmarks().has(turn.id);
       popTitle.textContent = turn.userText || `Сообщение #${index + 1}`;
 
@@ -1259,7 +1253,9 @@
 
       popBookmarkBtn.classList.toggle('is-bookmarked', isBookmarked);
       popBookmarkSvg.setAttribute('fill', isBookmarked ? 'currentColor' : 'none');
+    };
 
+    const positionPopover = (btn) => {
       const btnRect = btn.getBoundingClientRect();
       const railRect = rail.getBoundingClientRect();
 
@@ -1281,11 +1277,51 @@
       popover.style.visibility = '';
     };
 
+    const hidePopover = () => {
+      hoveredIndex = -1;
+      hoveredTurnId = null;
+      popover.classList.remove('is-open');
+    };
+
+    const refreshPopover = () => {
+      if (!hoveredTurnId) return;
+
+      const index = orderedTurns.findIndex((t) => t.id === hoveredTurnId);
+      const turn = index >= 0 ? orderedTurns[index] : null;
+      if (!turn) {
+        hidePopover();
+        updateWave();
+        return;
+      }
+
+      hoveredIndex = index;
+      renderPopoverContent(turn, index);
+
+      if (popover.classList.contains('is-open')) {
+        const btn = itemButtons[index];
+        if (btn) positionPopover(btn);
+      }
+    };
+
+    const showPopover = (index) => {
+      clearTimeout(hideTimer);
+
+      const turn = orderedTurns[index];
+      const btn = itemButtons[index];
+      if (!turn || !btn) return;
+
+      hoveredIndex = index;
+      hoveredTurnId = turn.id;
+      updateWave();
+
+      renderPopoverContent(turn, index);
+      positionPopover(btn);
+    };
+
     const scheduleHide = () => {
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        hoveredIndex = -1;
-        popover.classList.remove('is-open');
+        hidePopover();
         updateWave();
       }, 150);
     };
@@ -1456,8 +1492,7 @@
         hashNavToken += 1;
         stopHashRetry();
         currentSessionId = sid;
-        hoveredIndex = -1;
-        popover.classList.remove('is-open');
+        hidePopover();
         lastRenderedSig = '';
       }
 
@@ -1466,26 +1501,40 @@
 
       if (!vp) {
         root.style.display = 'none';
-        popover.classList.remove('is-open');
+        hidePopover();
         return;
       }
 
       scanMountedDom();
       tryHydrateFromApi(currentSessionId);
 
+      // Запоминаем позицию рейла и hover до возможной перестройки.
+      const railRect = rail.getBoundingClientRect();
+      const previousScrollTop = rail.scrollTop;
+      const previousHoveredId = hoveredTurnId;
+      const firstVisibleIndex = itemButtons.findIndex(
+        (btn) => btn.getBoundingClientRect().bottom > railRect.top
+      );
+      const previousFirstId = firstVisibleIndex >= 0
+        ? orderedTurns[firstVisibleIndex]?.id ?? null
+        : null;
+      const previousFirstOffset = firstVisibleIndex >= 0
+        ? itemButtons[firstVisibleIndex].getBoundingClientRect().top - railRect.top
+        : 0;
+
       orderedTurns = getOrderedTurns();
       if (orderedTurns.length < CONFIG.minMessages) {
         root.style.display = 'none';
-        popover.classList.remove('is-open');
-        hoveredIndex = -1;
+        hidePopover();
         lastRenderedSig = '';
         return;
       }
 
-      const sig = `${currentSessionId}#${orderedTurns.map((t) => `${t.id}:${t.userText.length}`).join('|')}`;
+      const sig = `${currentSessionId}#${orderedTurns.map((t) => t.id).join('|')}`;
       if (sig === lastRenderedSig) {
         root.style.display = 'block';
         positionRail();
+        refreshPopover();
         updateActiveTicks();
         return;
       }
@@ -1516,7 +1565,28 @@
       rail.appendChild(frag);
       root.style.display = 'block';
       positionRail();
+
+      // Восстанавливаем hover по id и позицию по первому видимому ходу.
+      hoveredIndex = previousHoveredId
+        ? orderedTurns.findIndex((t) => t.id === previousHoveredId)
+        : -1;
+      hoveredTurnId = hoveredIndex >= 0 ? previousHoveredId : null;
+
+      const newFirstIndex = previousFirstId
+        ? orderedTurns.findIndex((t) => t.id === previousFirstId)
+        : -1;
+      const newFirstBtn = newFirstIndex >= 0 ? itemButtons[newFirstIndex] : null;
+
+      if (newFirstBtn) {
+        const newOffset = newFirstBtn.getBoundingClientRect().top - rail.getBoundingClientRect().top;
+        rail.scrollTop += newOffset - previousFirstOffset;
+      } else {
+        rail.scrollTop = previousScrollTop;
+      }
+
       updateWave();
+      if (hoveredIndex >= 0) refreshPopover();
+      else hidePopover();
       updateActiveTicks();
     };
 
@@ -1533,13 +1603,16 @@
     popover.addEventListener('mouseleave', scheduleHide);
 
     popover.addEventListener('click', () => {
-      if (hoveredIndex >= 0) navigateToTurn(hoveredIndex);
+      const turn = hoveredTurnId
+        ? orderedTurns.find((t) => t.id === hoveredTurnId)
+        : null;
+      if (turn) navigateToTurn(turn);
     });
 
     popBookmarkBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (hoveredIndex < 0 || !orderedTurns[hoveredIndex]) return;
-      const isNow = toggleBookmark(orderedTurns[hoveredIndex].id);
+      if (!hoveredTurnId) return;
+      const isNow = toggleBookmark(hoveredTurnId);
       popBookmarkBtn.classList.toggle('is-bookmarked', isNow);
       popBookmarkSvg.setAttribute('fill', isNow ? 'currentColor' : 'none');
       updateWave();
