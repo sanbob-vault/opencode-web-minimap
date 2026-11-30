@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.1.0
+// @version      2.2.0
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -43,7 +43,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.1.0';
+  const SCRIPT_VERSION = '2.2.0';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',

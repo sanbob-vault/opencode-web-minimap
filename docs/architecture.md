@@ -2,7 +2,7 @@
 
 `opencode-web-minimap.user.js` — single-file userscript без сборки. Он читает локальный OpenCode API через пассивный fetch-tap, дополнительно сканирует виртуальный timeline в DOM и рисует rail с тиками сообщений.
 
-Текущая версия в `@version`: 2.1.0 (release bump не делался). `SCRIPT_VERSION` в скрипте должен совпадать с `@version`; CI проверяет это.
+Текущая версия в `@version`: 2.2.0. `SCRIPT_VERSION` в скрипте должен совпадать с `@version`; CI проверяет это.
 
 ## Поток данных
 

@@ -1,6 +1,6 @@
 # Testing
 
-Статус: baseline 2.1.0 и acceptance текущей ветки сняты автоматизированно в Chromium через CDP. Tampermonkey/Violentmonkey и Firefox не проверялись. Release/version bump не выполнялся.
+Статус: baseline 2.1.0 и acceptance текущей ветки сняты автоматизированно в Chromium через CDP. Версия поднята до 2.2.0; тег, release asset и обновление через менеджер userscript не проверялись. Tampermonkey/Violentmonkey и Firefox не проверялись.
 
 ## Окружение
 
@@ -68,7 +68,7 @@
 
 ## Acceptance текущей ветки
 
-Версия в `@version` пока `2.1.0`: release bump не делался. Проверки ниже — код в рабочем дереве после P0–P1.
+Версия в `@version` — `2.2.0`. Проверки ниже сняты после P0–P1; часть browser-проверок выполнялась до bump, но код после bump не менялся, кроме `@version`/`SCRIPT_VERSION`, LICENSE и метаданных.
 
 | # | Сценарий | Факт | Статус |
 |---|---|---|---|
