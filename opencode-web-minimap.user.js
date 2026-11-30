@@ -900,6 +900,7 @@
         --qnav-body: rgba(168, 177, 194, 0.84);
         --qnav-icon: rgba(168, 177, 194, 0.72);
         --qnav-icon-hover: #ffffff;
+        --qnav-focus-ring: rgba(96, 165, 250, 0.95);
       }
 
       .oc-qnav-root {
@@ -925,6 +926,7 @@
         --qnav-body: rgba(71, 85, 105, 0.88);
         --qnav-icon: rgba(100, 116, 139, 0.78);
         --qnav-icon-hover: #0f172a;
+        --qnav-focus-ring: rgba(37, 99, 235, 0.95);
       }
 
       .oc-qnav-rail {
@@ -982,6 +984,10 @@
 
       .oc-qnav-item.is-hovered .oc-qnav-bar {
         background: var(--qnav-tick-hover);
+      }
+
+      .oc-qnav-item:focus-visible .oc-qnav-bar {
+        box-shadow: 0 0 0 2px var(--qnav-focus-ring);
       }
 
       .oc-qnav-popover {
@@ -1053,6 +1059,10 @@
       .oc-qnav-bookmark-btn.is-bookmarked {
         color: var(--qnav-tick-bookmark);
       }
+      .oc-qnav-bookmark-btn:focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 2px var(--qnav-focus-ring);
+      }
 
       .oc-qnav-pop-body {
         font-size: 12.5px;
@@ -1080,6 +1090,8 @@
 
     const rail = document.createElement('div');
     rail.className = 'oc-qnav-rail';
+    rail.setAttribute('role', 'navigation');
+    rail.setAttribute('aria-label', 'Навигация по сообщениям');
     root.appendChild(rail);
 
     const popover = document.createElement('div');
@@ -1458,7 +1470,20 @@
     };
 
     // --- Волна и подсветка ---
+    const updateTickLabels = () => {
+      itemButtons.forEach((btn, i) => {
+        const turn = orderedTurns[i];
+        if (!turn) return;
+        const preview = cleanText(turn.userText || '', 60);
+        btn.setAttribute(
+          'aria-label',
+          preview ? `Сообщение ${i + 1}: ${preview}` : `Сообщение ${i + 1}`
+        );
+      });
+    };
+
     const updateWave = () => {
+      updateTickLabels();
       const bookmarks = getBookmarks();
       itemButtons.forEach((btn, i) => {
         const turn = orderedTurns[i];
@@ -1864,6 +1889,25 @@
         ? itemButtons[firstVisibleIndex].getBoundingClientRect().top - railRect.top
         : 0;
 
+      const activeEl = document.activeElement;
+      let focusState = null;
+      if (activeEl instanceof Element) {
+        if (rail.contains(activeEl)) {
+          const tick = activeEl.closest('.oc-qnav-item');
+          const index = tick ? itemButtons.indexOf(tick) : -1;
+          focusState = {
+            kind: 'tick',
+            turnId: index >= 0 ? orderedTurns[index]?.id ?? null : null,
+            index
+          };
+        } else if (popover.contains(activeEl)) {
+          const index = hoveredTurnId
+            ? orderedTurns.findIndex((t) => t.id === hoveredTurnId)
+            : -1;
+          focusState = { kind: 'bookmark', turnId: hoveredTurnId, index };
+        }
+      }
+
       orderedTurns = getOrderedTurns();
       if (orderedTurns.length < CONFIG.minMessages) {
         root.style.display = 'none';
@@ -1934,6 +1978,42 @@
       if (hoveredIndex >= 0) refreshPopover();
       else hidePopover();
       updateActiveTicks();
+
+      if (focusState) {
+        if (focusState.kind === 'bookmark') {
+          const turnIndex = focusState.turnId
+            ? orderedTurns.findIndex((t) => t.id === focusState.turnId)
+            : -1;
+          if (turnIndex >= 0) {
+            showPopover(turnIndex);
+            ensureTurnVisible(turnIndex);
+            try {
+              popBookmarkBtn.focus({ preventScroll: true });
+            } catch {
+              popBookmarkBtn.focus();
+            }
+          }
+        }
+
+        if (focusState.kind === 'tick' || !document.activeElement?.closest?.('.oc-qnav-popover')) {
+          let targetIndex = focusState.turnId
+            ? orderedTurns.findIndex((t) => t.id === focusState.turnId)
+            : -1;
+          if (targetIndex < 0) {
+            targetIndex = Math.min(Math.max(focusState.index, 0), itemButtons.length - 1);
+          }
+
+          const target = itemButtons[targetIndex];
+          if (target) {
+            try {
+              target.focus({ preventScroll: true });
+            } catch {
+              target.focus();
+            }
+            ensureTurnVisible(targetIndex);
+          }
+        }
+      }
     };
 
     const scheduleRescan = (delay = 180) => {
@@ -1947,6 +2027,7 @@
       scanTimer = setTimeout(() => {
         const beforeIds = orderedTurns.map((t) => t.id).join('|');
         if (!scanMountedDom()) {
+          updateTickLabels();
           updateActiveTicks();
           return;
         }
@@ -1958,6 +2039,7 @@
           return;
         }
 
+        updateTickLabels();
         refreshPopover();
         updateActiveTicks();
       }, delay);
@@ -1972,6 +2054,7 @@
 
     rail.addEventListener('focusout', (e) => {
       if (e.relatedTarget instanceof Node && popover.contains(e.relatedTarget)) return;
+      if (e.relatedTarget instanceof Node && rail.contains(e.relatedTarget)) return;
       scheduleHide();
     });
 
