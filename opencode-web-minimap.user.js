@@ -87,7 +87,21 @@
       const saved = all[sessionId];
       if (saved && Array.isArray(saved.items)) {
         for (const item of saved.items) {
-          if (item && item.id) map.set(item.id, { ...item });
+          if (!item || !item.id) continue;
+          map.set(item.id, {
+            ...item,
+            seq: Number.isFinite(item.seq) ? item.seq : null,
+            assistantSeq: Number.isFinite(item.assistantSeq) ? item.assistantSeq : null,
+            assistantCompleted: Number.isFinite(item.assistantCompleted)
+              ? item.assistantCompleted
+              : null,
+            assistantFromApi: Boolean(item.assistantFromApi),
+            rowIndex: Number.isFinite(item.rowIndex) ? item.rowIndex : null,
+            top: Number.isFinite(item.top) ? item.top : null,
+            userText: typeof item.userText === 'string' ? item.userText : '',
+            assistantText: typeof item.assistantText === 'string' ? item.assistantText : '',
+            fromApi: Boolean(item.fromApi)
+          });
         }
       }
       sessionStore.set(sessionId, map);
@@ -106,12 +120,15 @@
         updatedAt: Date.now(),
         items: [...map.values()].map((t) => ({
           id: t.id,
-          apiIndex: t.apiIndex ?? null,
+          seq: t.seq ?? null,
+          assistantSeq: t.assistantSeq ?? null,
+          assistantCompleted: t.assistantCompleted ?? null,
           rowIndex: t.rowIndex ?? null,
           top: t.top ?? null,
           userText: t.userText || '',
           assistantText: t.assistantText || '',
-          fromApi: Boolean(t.fromApi)
+          fromApi: Boolean(t.fromApi),
+          assistantFromApi: Boolean(t.assistantFromApi)
         }))
       };
       // Ограничиваем число сохранённых сессий (LRU)
@@ -131,19 +148,22 @@
     const map = getSessionMap(sessionId);
     const prev = map.get(id) || {
       id,
-      apiIndex: null,
+      seq: null,
+      assistantSeq: null,
+      assistantCompleted: null,
       rowIndex: null,
       top: null,
       userText: '',
       assistantText: '',
-      fromApi: false
+      fromApi: false,
+      assistantFromApi: false
     };
 
     const next = { ...prev };
     let changed = !map.has(id);
 
-    if (patch.apiIndex != null && next.apiIndex !== patch.apiIndex) {
-      next.apiIndex = patch.apiIndex;
+    if (Number.isFinite(patch.seq) && next.seq !== patch.seq) {
+      next.seq = patch.seq;
       changed = true;
     }
     if (patch.rowIndex != null && next.rowIndex !== patch.rowIndex) {
@@ -172,10 +192,26 @@
     }
     if (patch.assistantText) {
       const cleaned = cleanText(patch.assistantText, CONFIG.assistantPreviewLimit);
-      if (cleaned && (!next.assistantText || patch.fromApi || cleaned.length > next.assistantText.length)) {
-        if (next.assistantText !== cleaned) {
-          next.assistantText = cleaned;
-          changed = true;
+      const apiText = Boolean(patch.fromApi) && Number.isFinite(patch.assistantSeq);
+      const nextSeq = apiText ? patch.assistantSeq : null;
+      const nextCompleted = Number.isFinite(patch.assistantCompleted)
+        ? patch.assistantCompleted
+        : null;
+      const prevSeq = Number.isFinite(next.assistantSeq) ? next.assistantSeq : null;
+
+      const isFirst = !next.assistantText;
+      const isNewer = apiText && (prevSeq == null || nextSeq >= prevSeq);
+      // DOM может обновлять превью, пока API не сообщил completed.
+      const domAllowed = !apiText && next.assistantCompleted == null;
+
+      if (cleaned && (isFirst || isNewer || domAllowed)) {
+        if (next.assistantText !== cleaned) changed = true;
+        next.assistantText = cleaned;
+
+        if (apiText) {
+          next.assistantSeq = nextSeq;
+          next.assistantCompleted = nextCompleted;
+          next.assistantFromApi = true;
         }
       }
     }
@@ -886,14 +922,32 @@
     // --- Сортировка ходов в хронологическом порядке ---
     const getOrderedTurns = () => {
       const map = getSessionMap(currentSessionId);
-      const list = [...map.values()].filter((t) => t.userText || t.fromApi);
-      list.sort((a, b) => {
-        if (a.apiIndex != null && b.apiIndex != null) return a.apiIndex - b.apiIndex;
-        if (a.rowIndex != null && b.rowIndex != null) return a.rowIndex - b.rowIndex;
-        if (a.top != null && b.top != null) return a.top - b.top;
+      const list = [...map.values()].filter((t) => t.userText || Number.isFinite(t.seq));
+
+      // Детерминированный порядок: API-ходы с seq идут по времени; ходы без seq
+      // (старый кэш/DOM-only) — по rowIndex/top. Смешивать seq и rowIndex
+      // в одном компараторе нельзя: получается нетранзитивный порядок.
+      const keyed = list.map((turn) => {
+        const seq = Number.isFinite(turn.seq) ? turn.seq : null;
+        return {
+          turn,
+          tier: seq == null ? 1 : 0,
+          seq: seq ?? 0,
+          rowIndex: Number.isFinite(turn.rowIndex) ? turn.rowIndex : Infinity,
+          top: Number.isFinite(turn.top) ? turn.top : Infinity,
+          id: turn.id
+        };
+      });
+
+      keyed.sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        if (a.seq !== b.seq) return a.seq - b.seq;
+        if (a.rowIndex !== b.rowIndex) return a.rowIndex - b.rowIndex;
+        if (a.top !== b.top) return a.top - b.top;
         return a.id.localeCompare(b.id);
       });
-      return list;
+
+      return keyed.map((item) => item.turn);
     };
 
     // --- Тема и позиционирование ---
