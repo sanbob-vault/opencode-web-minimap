@@ -880,7 +880,7 @@
     popover.innerHTML = `
       <div class="oc-qnav-pop-head">
         <div class="oc-qnav-pop-title"></div>
-        <button type="button" class="oc-qnav-bookmark-btn" title="Закладка" aria-label="Закладка">
+        <button type="button" class="oc-qnav-bookmark-btn" title="Закладка" aria-label="Закладка" aria-pressed="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
           </svg>
@@ -1299,9 +1299,18 @@
         visibleIds.add(closestId);
       }
 
+      // Если видимых ходов несколько, aria-current получает ближайший к верху.
+      const currentId = closestId && visibleIds.has(closestId)
+        ? closestId
+        : visibleIds.values().next().value ?? null;
+
       itemButtons.forEach((btn, i) => {
         const turn = orderedTurns[i];
-        btn.classList.toggle('is-active', Boolean(turn && visibleIds.has(turn.id)));
+        const isActive = Boolean(turn && visibleIds.has(turn.id));
+        btn.classList.toggle('is-active', isActive);
+
+        if (turn && turn.id === currentId) btn.setAttribute('aria-current', 'true');
+        else btn.removeAttribute('aria-current');
       });
     };
 
@@ -1311,6 +1320,7 @@
         rafScroll = 0;
         updateActiveTicks();
         scheduleScan(140);
+        scheduleHide();
       });
     };
 
@@ -1328,6 +1338,7 @@
       }
 
       popBookmarkBtn.classList.toggle('is-bookmarked', isBookmarked);
+      popBookmarkBtn.setAttribute('aria-pressed', String(isBookmarked));
       popBookmarkSvg.setAttribute('fill', isBookmarked ? 'currentColor' : 'none');
     };
 
@@ -1471,13 +1482,33 @@
     let hashNavToken = 0;
     let stopHashRetry = () => {};
 
+    const ensureTurnVisible = (index) => {
+      const btn = itemButtons[index];
+      if (!btn) return;
+
+      const railRect = rail.getBoundingClientRect();
+      const rect = btn.getBoundingClientRect();
+      if (rect.top < railRect.top) {
+        rail.scrollTop -= railRect.top - rect.top;
+      } else if (rect.bottom > railRect.bottom) {
+        rail.scrollTop += rect.bottom - railRect.bottom;
+      }
+    };
+
     const navigateToTurn = (turnOrIndex) => {
-      const turn = typeof turnOrIndex === 'number'
-        ? orderedTurns[turnOrIndex]
-        : turnOrIndex;
+      const index = typeof turnOrIndex === 'number'
+        ? turnOrIndex
+        : orderedTurns.indexOf(turnOrIndex);
+      const turn = index >= 0 ? orderedTurns[index] : turnOrIndex;
 
       if (!turn?.id) return;
 
+      if (index >= 0) {
+        ensureTurnVisible(index);
+        if (hoveredTurnId === turn.id && popover.classList.contains('is-open')) {
+          refreshPopover();
+        }
+      }
       stopHashRetry();
 
       const hash = `#message-${turn.id}`;
@@ -1658,6 +1689,7 @@
         btn.appendChild(bar);
 
         btn.addEventListener('mouseenter', () => showPopover(i));
+        btn.addEventListener('focus', () => showPopover(i));
         btn.addEventListener('click', () => navigateToTurn(i));
 
         frag.appendChild(btn);
@@ -1726,6 +1758,23 @@
     popover.addEventListener('mouseenter', () => clearTimeout(hideTimer));
     popover.addEventListener('mouseleave', scheduleHide);
 
+    rail.addEventListener('focusout', (e) => {
+      if (e.relatedTarget instanceof Node && popover.contains(e.relatedTarget)) return;
+      scheduleHide();
+    });
+
+    popover.addEventListener('focusout', (e) => {
+      if (e.relatedTarget instanceof Node && popover.contains(e.relatedTarget)) return;
+      if (e.relatedTarget instanceof Node && rail.contains(e.relatedTarget)) return;
+      scheduleHide();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !popover.classList.contains('is-open')) return;
+      hidePopover();
+      updateWave();
+    });
+
     popover.addEventListener('click', () => {
       const turn = hoveredTurnId
         ? orderedTurns.find((t) => t.id === hoveredTurnId)
@@ -1738,11 +1787,15 @@
       if (!hoveredTurnId) return;
       const isNow = toggleBookmark(hoveredTurnId);
       popBookmarkBtn.classList.toggle('is-bookmarked', isNow);
+      popBookmarkBtn.setAttribute('aria-pressed', String(isNow));
       popBookmarkSvg.setAttribute('fill', isNow ? 'currentColor' : 'none');
       updateWave();
     });
 
-    window.addEventListener('resize', positionRail, { passive: true });
+    window.addEventListener('resize', () => {
+      positionRail();
+      if (popover.classList.contains('is-open')) refreshPopover();
+    }, { passive: true });
 
     window.addEventListener('storage', (e) => {
       if (e.key !== STORAGE_BOOKMARKS_KEY) return;
