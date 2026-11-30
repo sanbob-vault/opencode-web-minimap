@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         OpenCode Message Navigator (Codex Style)
+// @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
 // @version      2.0.0
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
