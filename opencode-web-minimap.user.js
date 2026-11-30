@@ -1111,6 +1111,7 @@
     let viewport = null;
     let hoveredIndex = -1;
     let hoveredTurnId = null;
+    let cursorTurnId = null;
     let hideTimer = 0;
     let rescanTimer = 0;
     let rafScroll = 0;
@@ -1708,6 +1709,8 @@
 
       if (!turn?.id) return;
 
+      cursorTurnId = turn.id;
+
       if (index >= 0) {
         ensureTurnVisible(index);
         if (hoveredTurnId === turn.id && popover.classList.contains('is-open')) {
@@ -1829,6 +1832,7 @@
         hashNavToken += 1;
         stopHashRetry();
         currentSessionId = sid;
+        cursorTurnId = null;
         hidePopover();
         lastRenderedSig = '';
       }
@@ -1894,7 +1898,10 @@
         btn.appendChild(bar);
 
         btn.addEventListener('mouseenter', () => showPopover(i));
-        btn.addEventListener('focus', () => showPopover(i));
+        btn.addEventListener('focus', () => {
+          cursorTurnId = orderedTurns[i]?.id ?? null;
+          showPopover(i);
+        });
         btn.addEventListener('click', () => navigateToTurn(i));
 
         frag.appendChild(btn);
@@ -2027,11 +2034,24 @@
         if (dialog && dialog.getClientRects().length > 0) return;
         if (orderedTurns.length === 0) return;
 
-        const activeIdx = itemButtons.findIndex((b) => b.classList.contains('is-active'));
-        const cur = activeIdx === -1 ? 0 : activeIdx;
-        const next = e.key === 'ArrowDown'
-          ? Math.min(orderedTurns.length - 1, cur + 1)
-          : Math.max(0, cur - 1);
+        const cursorIndex = cursorTurnId
+          ? orderedTurns.findIndex((t) => t.id === cursorTurnId)
+          : -1;
+
+        let currentIndex = -1;
+        if (cursorTurnId) {
+          // После ручного скролла старый cursor может быть уже не виден:
+          // тогда продолжаем от ближайшего к верху видимого хода.
+          currentIndex = cursorIndex >= 0 && itemButtons[cursorIndex]?.classList.contains('is-active')
+            ? cursorIndex
+            : itemButtons.findIndex((b) => b.hasAttribute('aria-current'));
+        }
+
+        const next = currentIndex === -1
+          ? (e.key === 'ArrowDown' ? 0 : orderedTurns.length - 1)
+          : e.key === 'ArrowDown'
+            ? Math.min(orderedTurns.length - 1, currentIndex + 1)
+            : Math.max(0, currentIndex - 1);
 
         e.preventDefault();
         navigateToTurn(next);
