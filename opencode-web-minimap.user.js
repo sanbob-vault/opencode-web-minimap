@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.3.1
+// @version      2.3.2
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
 // @homepageURL  https://github.com/sanbob-vault/opencode-web-minimap
 // @supportURL   https://github.com/sanbob-vault/opencode-web-minimap/issues
-// @downloadURL  https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
-// @updateURL    https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
+// @downloadURL  https://github.com/sanbob-vault/opencode-web-minimap/releases/latest/download/opencode-web-minimap.user.js
+// @updateURL    https://github.com/sanbob-vault/opencode-web-minimap/releases/latest/download/opencode-web-minimap.user.js
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
 // @grant        none
@@ -42,7 +42,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.3.1';
+  const SCRIPT_VERSION = '2.3.2';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',

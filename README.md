@@ -15,16 +15,16 @@ Userscript для навигации по сообщениям в локальн
 ## Установка
 
 1. Установите Tampermonkey или Violentmonkey.
-2. Откройте raw-файл в браузере с менеджером userscript:
+2. Откройте файл последнего релиза в браузере с менеджером userscript:
 
    ```
-   https://raw.githubusercontent.com/sanbob-vault/opencode-web-minimap/main/opencode-web-minimap.user.js
+   https://github.com/sanbob-vault/opencode-web-minimap/releases/latest/download/opencode-web-minimap.user.js
    ```
 
 3. Подтвердите установку.
 4. Откройте локальный OpenCode, например `http://localhost:4096` или `http://127.0.0.1:4096`.
 
-Обновление — через менеджер userscript. Release asset и `@updateURL` на GitHub Releases пока не подключены: сначала нужно проверить обновление в реальном менеджере.
+Обновление — через менеджер userscript: `@updateURL` и `@downloadURL` указывают на ассет последнего релиза. Реальная проверка обновления в Tampermonkey/Violentmonkey пока не выполнялась.
 
 ## Возможности
 
