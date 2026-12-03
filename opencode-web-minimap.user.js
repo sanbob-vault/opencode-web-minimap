@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.3.3
+// @version      2.3.4
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -43,7 +43,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.3.3';
+  const SCRIPT_VERSION = '2.3.4';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -1153,14 +1153,10 @@
 
       .oc-qnav-bar {
         display: block;
-        height: 2.5px;
+        height: var(--qnav-bar-height, 2.5px);
         width: 12px;
         border-radius: 999px;
         background: var(--qnav-tick);
-        /* Отдельный слой: при дробном devicePixelRatio браузер иначе снапит
-           верх и низ каждой плашки независимо, и соседние тики выходят
-           на 1 device px толще/тоньше друг друга. */
-        will-change: transform;
         transition:
           width 150ms cubic-bezier(0.22, 1, 0.36, 1),
           background-color 140ms ease,
@@ -2335,6 +2331,15 @@
       }
     };
 
+    const applyRailMetrics = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const basePitch = orderedTurns.length > 35 ? 8 : orderedTurns.length > 20 ? 10 : 13;
+      const pitchDev = Math.max(1, Math.round(basePitch * dpr));
+      const barDev = Math.max(1, Math.round(2.5 * dpr));
+      rail.style.setProperty('--qnav-pitch', `${pitchDev / dpr}px`);
+      rail.style.setProperty('--qnav-bar-height', `${barDev / dpr}px`);
+    };
+
     const renderRail = () => {
       const sid = getSessionId();
       const scope = getServerScope();
@@ -2418,6 +2423,8 @@
         return;
       }
 
+      applyRailMetrics();
+
       const sig = `${currentSessionId}#${orderedTurns.map((t) => t.id).join('|')}`;
       if (sig === lastRenderedSig) {
         root.style.display = 'block';
@@ -2428,9 +2435,6 @@
         return;
       }
       lastRenderedSig = sig;
-
-      const pitch = orderedTurns.length > 35 ? 8 : orderedTurns.length > 20 ? 10 : 13;
-      rail.style.setProperty('--qnav-pitch', `${pitch}px`);
 
       rail.innerHTML = '';
       const frag = document.createDocumentFragment();
@@ -2598,6 +2602,7 @@
     });
 
     window.addEventListener('resize', () => {
+      applyRailMetrics();
       positionRail();
       if (popover.classList.contains('is-open')) refreshPopover();
     }, { passive: true });
