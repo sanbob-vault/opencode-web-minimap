@@ -32,6 +32,7 @@ History is loaded from the local API, so the rail works with long sessions regar
 - Revert is live: staging, cancelling (`Redo`) and committing (`Undo` / sending a prompt) are picked up from the server event stream without a reload. Committed turns are removed from the cache, their bookmarks and pending replies are dropped.
 - Fork is live too: the child session gets its own tick history and does not inherit the parent's revert or bookmarks; the prompt it was forked from stays a composer draft until sent.
 - Deleting a session removes its rail cache and bookmarks; cancelling a queued prompt removes its tick.
+- After a reconnect, cached sessions are marked stale and reconciled from the API when opened again; terminal tombstones stop deleted turns from coming back.
 - Light/dark theme, `prefers-reduced-motion`, and `focus-visible` support.
 - On `pointer: coarse` the rail is hidden: 8–13 px ticks don't work for touch.
 

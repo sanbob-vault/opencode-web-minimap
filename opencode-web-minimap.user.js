@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.4.0
+// @version      2.4.1
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -43,7 +43,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.4.0';
+  const SCRIPT_VERSION = '2.4.1';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -98,12 +98,18 @@
   const sessionReverts = new Map();
   /** @type {Map<string, number>} sessionId -> monotonically growing generation */
   const sessionEpochs = new Map();
+  const SESSION_EPOCH_LIMIT = 500;
   /** @type {Set<string>} sessions removed by `session.deleted` until page reload */
   const deletedSessions = new Set();
-  /** @type {Map<string, Set<string>>} sessionId -> IDs removed by commit/cancel; a stale DOM row must not revive them */
-  const removedTurnIds = new Map();
+  /** @type {Map<string, Set<string>>} sessionId -> IDs removed by commit/cancel; terminal, never revived by API */
+  const terminalTurnIds = new Map();
+  /** @type {Map<string, Set<string>>} sessionId -> IDs pruned by reconcile; a fresh authoritative API message may restore them */
+  const prunedTurnIds = new Map();
+  /** @type {Set<string>} sessions that need a full reconcile before their cache can be trusted */
+  const staleSessionIds = new Set();
   /** @type {Map<string, number>} sessionId -> do not scan the DOM until this timestamp or a successful reconcile */
-  const sessionCommitPending = new Map();
+  const sessionScanHold = new Map();
+  const TOMBSTONE_LIMIT = 2000;
   /** @type {Map<string, {baseUrl: string, origin: string, apiPrefix: string, directory: string|null, auth: string|null, updatedAt: number}>} `${serverScope}|${baseUrl}` */
   const apiMetaByBase = new Map();
   /** @type {Map<string, string>} `${serverScope}|${sessionId}` -> baseUrl */
@@ -119,10 +125,12 @@
   let onBookmarksUpdated = null;
   let onServerConnected = null;
   let onSessionCommit = null;
+  let onSessionPurged = null;
   let onSseTapStart = null;
   let dataUpdateSuppression = 0;
   let dataUpdatePending = false;
   let tappedSseStreams = 0;
+  let serverConnectedAt = 0;
   /** @type {any[]} events seen before the script is confirmed as OpenCode */
   const bufferedServerEvents = [];
 
@@ -148,6 +156,15 @@
   const bumpSessionEpoch = (sessionId) => {
     const next = getSessionEpoch(sessionId) + 1;
     sessionEpochs.set(sessionId, next);
+
+    if (sessionEpochs.size > SESSION_EPOCH_LIMIT) {
+      for (const key of sessionEpochs.keys()) {
+        if (key === sessionId || sessionStore.has(key) || staleSessionIds.has(key)) continue;
+        sessionEpochs.delete(key);
+        break;
+      }
+    }
+
     return next;
   };
 
@@ -249,9 +266,22 @@
     let buffer = '';
     let eventType = '';
     let dataLines = [];
+    let pendingCR = false;
 
     return (chunk) => {
+      if (pendingCR) {
+        buffer += '\r';
+        pendingCR = false;
+      }
       buffer += String(chunk ?? '');
+
+      // A trailing CR may be the first half of CRLF split across chunks.
+      // Hold it until the next chunk instead of treating it as a complete line.
+      if (buffer.endsWith('\r')) {
+        buffer = buffer.slice(0, -1);
+        pendingCR = true;
+      }
+
       const events = [];
 
       for (;;) {
@@ -288,6 +318,23 @@
     };
   };
 
+  const SSE_RELEVANT_TYPES = new Set([
+    'server.connected',
+    'session.revert.staged',
+    'session.revert.cleared',
+    'session.revert.committed',
+    'session.inbox.cancelled',
+    'session.deleted',
+    'session.created',
+    'session.moved'
+  ]);
+
+  const SSE_RELEVANT_PATTERN =
+    /"type"\s*:\s*"(?:server\.connected|session\.(?:revert\.(?:staged|cleared|committed)|inbox\.cancelled|deleted|created|moved))"/;
+
+  const isRelevantSseRecord = (record) =>
+    Boolean(record) && (SSE_RELEVANT_TYPES.has(record.type) || SSE_RELEVANT_PATTERN.test(record.data || ''));
+
   // Server-side commit deletes messages with `seq >= boundary.seq`; in forked
   // sessions message IDs are not chronological, so prefer order keys and only
   // fall back to ID comparison for entries without one.
@@ -307,6 +354,34 @@
     }
 
     return ids;
+  };
+
+  const planCommitCleanup = ({
+    turns,
+    pending,
+    boundaryMessageID,
+    orderKey,
+    cutoff
+  }) => {
+    const hasCutoff = Number.isFinite(cutoff);
+    const isBeforeCutoff = (seq) => !hasCutoff || !Number.isFinite(seq) || seq <= cutoff;
+    const eligibleTurns = (turns || []).filter((turn) => turn?.id && isBeforeCutoff(turn.seq));
+    const turnIds = collectCommittedTurnIds(eligibleTurns, boundaryMessageID, orderKey);
+
+    const resolved = Number.isFinite(orderKey) ? orderKey : null;
+    const pendingIds = new Set();
+    const pendingEntries = pending instanceof Map ? pending.entries() : Object.entries(pending || {});
+
+    for (const [assistantId, item] of pendingEntries) {
+      if (!assistantId || !isBeforeCutoff(item?.seq)) continue;
+      if (resolved != null && Number.isFinite(item?.seq)) {
+        if (item.seq >= resolved) pendingIds.add(assistantId);
+      } else if (String(assistantId) >= String(boundaryMessageID)) {
+        pendingIds.add(assistantId);
+      }
+    }
+
+    return { turnIds, pendingIds };
   };
 
   const trimTrailingSlash = (value) => (value.length > 1 ? value.replace(/\/+$/, '') : value);
@@ -616,15 +691,29 @@
     return true;
   };
 
-  const purgeTurnIds = (sessionId, ids) => {
+  const rememberTombstones = (map, sessionId, ids) => {
+    let set = map.get(sessionId);
+    if (!set) {
+      set = new Set();
+      map.set(sessionId, set);
+    }
+    for (const id of ids) set.add(id);
+    while (set.size > TOMBSTONE_LIMIT) set.delete(set.values().next().value);
+    return set;
+  };
+
+  const purgeTurnIds = (sessionId, ids, options = {}) => {
     if (!sessionId || !ids || ids.size === 0) return false;
 
-    let removed = removedTurnIds.get(sessionId);
-    if (!removed) {
-      removed = new Set();
-      removedTurnIds.set(sessionId, removed);
+    const terminal = options.terminal === true;
+    rememberTombstones(terminal ? terminalTurnIds : prunedTurnIds, sessionId, ids);
+    if (terminal) {
+      const pruned = prunedTurnIds.get(sessionId);
+      if (pruned) {
+        for (const id of ids) pruned.delete(id);
+        if (pruned.size === 0) prunedTurnIds.delete(sessionId);
+      }
     }
-    for (const id of ids) removed.add(id);
 
     const map = sessionStore.get(sessionId);
     let changed = false;
@@ -667,8 +756,10 @@
     sessionStore.delete(sessionId);
     sessionReverts.delete(sessionId);
     pendingAssistants.delete(sessionId);
-    removedTurnIds.delete(sessionId);
-    sessionCommitPending.delete(sessionId);
+    terminalTurnIds.delete(sessionId);
+    prunedTurnIds.delete(sessionId);
+    staleSessionIds.delete(sessionId);
+    sessionScanHold.delete(sessionId);
     dirtySessions.delete(sessionId);
 
     for (const [id, owner] of [...turnOwners]) {
@@ -688,6 +779,7 @@
     }
 
     removeBookmarks(sessionId, null);
+    if (typeof onSessionPurged === 'function') onSessionPurged(sessionId);
     notifyDataUpdated();
     return true;
   };
@@ -729,39 +821,28 @@
     // The snapshot below keeps a prompt sent right after commit out of cleanup.
     clearSessionRevert(sessionId);
     bumpSessionEpoch(sessionId);
+    staleSessionIds.add(sessionId);
     // Until the post-commit history is reconciled, the DOM may still contain
     // rows from the deleted projection. Do not let them back into the cache.
-    sessionCommitPending.set(sessionId, Date.now() + 10000);
+    sessionScanHold.set(sessionId, Date.now() + 10000);
     if (typeof onSessionCommit === 'function') onSessionCommit(sessionId);
 
     const finalize = (orderKey) => {
-      const resolved = Number.isFinite(orderKey) ? orderKey : null;
-      const beforeCutoff = (turn) =>
-        cutoff == null || !Number.isFinite(turn.seq) || turn.seq <= cutoff;
-      const ids = collectCommittedTurnIds(
-        turnSnapshot.filter(beforeCutoff),
+      const { turnIds, pendingIds } = planCommitCleanup({
+        turns: turnSnapshot,
+        pending: pendingSnapshot,
         boundaryMessageID,
-        resolved
-      );
-      if (ids.size > 0) purgeTurnIds(sessionId, ids);
+        orderKey,
+        cutoff
+      });
 
-      if (pendingSnapshot) {
-        const stalePending = new Set();
-        for (const [assistantId, item] of pendingSnapshot) {
-          if (cutoff != null && Number.isFinite(item.seq) && item.seq > cutoff) continue;
-          if (resolved != null && Number.isFinite(item.seq)) {
-            if (item.seq >= resolved) stalePending.add(assistantId);
-          } else if (String(assistantId) >= String(boundaryMessageID)) {
-            stalePending.add(assistantId);
-          }
-        }
+      if (turnIds.size > 0) purgeTurnIds(sessionId, turnIds, { terminal: true });
 
-        if (stalePending.size > 0) {
-          const pending = pendingAssistants.get(sessionId);
-          if (pending) {
-            for (const id of stalePending) pending.delete(id);
-            if (pending.size === 0) pendingAssistants.delete(sessionId);
-          }
+      if (pendingIds.size > 0) {
+        const pending = pendingAssistants.get(sessionId);
+        if (pending) {
+          for (const id of pendingIds) pending.delete(id);
+          if (pending.size === 0) pendingAssistants.delete(sessionId);
         }
       }
 
@@ -782,7 +863,7 @@
   const cancelInboxTurn = (sessionId, inboxID) => {
     if (!sessionId || !inboxID) return false;
 
-    const removed = purgeTurnIds(sessionId, new Set([inboxID]));
+    const removed = purgeTurnIds(sessionId, new Set([inboxID]), { terminal: true });
     if (!removed) notifyDataUpdated();
     return true;
   };
@@ -795,6 +876,7 @@
     if (!data || typeof data !== 'object') return;
 
     if (type === 'server.connected') {
+      serverConnectedAt = Date.now();
       if (typeof onServerConnected === 'function') onServerConnected();
       return;
     }
@@ -833,7 +915,10 @@
 
     if (type === 'session.created') {
       deletedSessions.delete(sessionId);
-      sessionCommitPending.delete(sessionId);
+      staleSessionIds.delete(sessionId);
+      sessionScanHold.delete(sessionId);
+      terminalTurnIds.delete(sessionId);
+      prunedTurnIds.delete(sessionId);
       return;
     }
 
@@ -856,7 +941,7 @@
 
   const handleServerEvent = (payload, fallbackType) => {
     if (!scriptEnabled) {
-      if (bufferedServerEvents.length < 500) {
+      if (bufferedServerEvents.length < 200) {
         bufferedServerEvents.push({ payload, fallbackType });
       }
       return;
@@ -931,14 +1016,14 @@
     if (!scriptEnabled && !isLikelyOpenCodeRoute()) return false;
 
     const authoritative = isAuthoritativeTurn(patch);
-    const removed = removedTurnIds.get(sessionId);
+    if (terminalTurnIds.get(sessionId)?.has(id)) return false;
 
-    if (removed?.has(id)) {
-      // A removed message must not be revived by a stale DOM row.
-      // A fresh authoritative API message clears the tombstone.
+    const pruned = prunedTurnIds.get(sessionId);
+    if (pruned?.has(id)) {
+      // A pruned ID may be restored only by a fresh authoritative API turn.
       if (!authoritative) return false;
-      removed.delete(id);
-      if (removed.size === 0) removedTurnIds.delete(sessionId);
+      pruned.delete(id);
+      if (pruned.size === 0) prunedTurnIds.delete(sessionId);
     }
 
     if (authoritative) {
@@ -1128,7 +1213,9 @@
       extractContentText,
       cleanText,
       createSseParser,
+      isRelevantSseRecord,
       collectCommittedTurnIds,
+      planCommitCleanup,
       isLikelyOpenCodeRoute,
       getRouteSessionId,
       isBaseForCurrentServer,
@@ -1376,10 +1463,14 @@
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const parser = createSseParser();
+    let finished = false;
+    let handlerErrorLogged = false;
 
     const dispatch = (records) => {
       for (const record of records) {
         if (requestScope !== getServerScope()) continue;
+        if (!isRelevantSseRecord(record)) continue;
+
         let payload;
         try {
           payload = JSON.parse(record.data);
@@ -1387,26 +1478,39 @@
           continue;
         }
         if (!payload || typeof payload !== 'object') continue;
-        handleServerEvent(payload, record.type);
+
+        try {
+          handleServerEvent(payload, record.type);
+        } catch (error) {
+          if (!handlerErrorLogged) {
+            handlerErrorLogged = true;
+            console.warn('[OpenCode Minimap] event handler failed:', error);
+          }
+        }
       }
     };
 
     try {
       for (;;) {
         if (!tapEnabled && !scriptEnabled) {
-          try {
-            await reader.cancel();
-          } catch { /* ignore */ }
           return;
         }
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          finished = true;
+          break;
+        }
         dispatch(parser(decoder.decode(value, { stream: true })));
       }
       dispatch(parser(decoder.decode()));
     } catch {
       /* stream aborted or server went away */
     } finally {
+      if (!finished) {
+        try {
+          await reader.cancel();
+        } catch { /* ignore */ }
+      }
       try {
         reader.releaseLock();
       } catch { /* ignore */ }
@@ -1561,6 +1665,44 @@
     };
   };
 
+  const buildSessionRequest = (candidate, sessionId, suffix = '', params = null) => {
+    const url = new URL(
+      `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}${suffix}`
+    );
+
+    if (candidate.directory) {
+      url.searchParams.set('location[directory]', candidate.directory);
+      if (!candidate.apiPrefix) url.searchParams.set('directory', candidate.directory);
+    }
+
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        if (value == null) continue;
+        url.searchParams.set(key, String(value));
+      }
+    }
+
+    const headers = {};
+    if (candidate.auth) headers.Authorization = candidate.auth;
+    if (!candidate.apiPrefix && candidate.directory) {
+      headers['x-opencode-directory'] = candidate.directory;
+    }
+
+    return { url, headers };
+  };
+
+  const getSessionFetchOptions = (headers, timeoutMs = 10000) => {
+    const timeoutSignal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(timeoutMs)
+        : undefined;
+    return {
+      credentials: 'include',
+      headers,
+      ...(timeoutSignal ? { signal: timeoutSignal } : {})
+    };
+  };
+
   const revertOrderRequests = new Map();
 
   const resolveRevertOrderKey = (sessionId, messageID) => {
@@ -1574,31 +1716,17 @@
       }
 
       for (const candidate of resolveApiBase(sessionId).candidates) {
-        const url = new URL(
-          `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageID)}`
+        const { url, headers } = buildSessionRequest(
+          candidate,
+          sessionId,
+          `/message/${encodeURIComponent(messageID)}`
         );
 
-        if (candidate.directory) {
-          url.searchParams.set('location[directory]', candidate.directory);
-          if (!candidate.apiPrefix) url.searchParams.set('directory', candidate.directory);
-        }
-
-        const headers = {};
-        if (candidate.auth) headers.Authorization = candidate.auth;
-        if (!candidate.apiPrefix && candidate.directory) {
-          headers['x-opencode-directory'] = candidate.directory;
-        }
-
         try {
-          const timeoutSignal =
-            typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-              ? AbortSignal.timeout(10000)
-              : undefined;
-          const res = await nativeFetch(url.href, {
-            credentials: 'include',
-            headers,
-            ...(timeoutSignal ? { signal: timeoutSignal } : {})
-          });
+          const res = await nativeFetch(
+            url.href,
+            getSessionFetchOptions(headers, 10000)
+          );
           if (!res.ok) continue;
           const ct = res.headers?.get('content-type') || '';
           if (!ct.includes('json')) continue;
@@ -2159,10 +2287,10 @@
       if (timelineBindings.get(timeline) !== routeKey) return false;
       if (`${currentServerScope}|${currentSessionId}` !== routeKey) return false;
 
-      const commitHold = sessionCommitPending.get(currentSessionId);
+      const commitHold = sessionScanHold.get(currentSessionId);
       if (commitHold) {
         if (commitHold > Date.now()) return false;
-        sessionCommitPending.delete(currentSessionId);
+        sessionScanHold.delete(currentSessionId);
       }
 
       const rows = getVirtualRows(timeline);
@@ -2202,6 +2330,7 @@
 
       const reconcile = Boolean(options.reconcile);
       const force = Boolean(options.force);
+      const retry = options.retry !== false;
       const hydrationKey = `${getServerScope()}|${sessionId}`;
       if (hydrateInFlight.has(hydrationKey)) return;
       if (!force && hydratedSessions.has(hydrationKey)) return;
@@ -2226,24 +2355,10 @@
         const resolved = resolveApiBase(sessionId);
 
         for (const candidate of resolved.candidates) {
-          const base = new URL(
-            `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}/message`
-          );
-          base.searchParams.set('limit', '200');
-          base.searchParams.set('order', 'asc');
-
-          if (candidate.directory) {
-            base.searchParams.set('location[directory]', candidate.directory);
-            if (!candidate.apiPrefix) {
-              base.searchParams.set('directory', candidate.directory);
-            }
-          }
-
-          const headers = {};
-          if (candidate.auth) headers.Authorization = candidate.auth;
-          if (!candidate.apiPrefix && candidate.directory) {
-            headers['x-opencode-directory'] = candidate.directory;
-          }
+          const { url: base, headers } = buildSessionRequest(candidate, sessionId, '/message', {
+            limit: '200',
+            order: 'asc'
+          });
 
           let cursor = null;
           let page = 0;
@@ -2259,17 +2374,10 @@
               url.searchParams.set('cursor', cursor);
             }
 
-            const timeoutSignal =
-              typeof AbortSignal !== 'undefined' &&
-              typeof AbortSignal.timeout === 'function'
-                ? AbortSignal.timeout(15000)
-                : undefined;
-
-            const res = await nativeFetch(url.href, {
-              credentials: 'include',
-              headers,
-              ...(timeoutSignal ? { signal: timeoutSignal } : {})
-            });
+            const res = await nativeFetch(
+              url.href,
+              getSessionFetchOptions(headers, 15000)
+            );
 
             // A commit/delete happened while this page was in flight. The
             // response may still contain the removed messages.
@@ -2334,11 +2442,15 @@
         finishDataUpdateBatch();
 
         if (success) {
-          hydratedSessions.add(hydrationKey);
-          hydrationFailures.delete(hydrationKey);
-          if (reconcile) {
-            pruneTurnsNotInSession(sessionId, seenUserIds, maxSeqSeen);
-            sessionCommitPending.delete(sessionId);
+          if (!deletedSessions.has(sessionId)) {
+            hydratedSessions.add(hydrationKey);
+            hydrationFailures.delete(hydrationKey);
+            if (reconcile) {
+              pruneTurnsNotInSession(sessionId, seenUserIds, maxSeqSeen);
+              staleSessionIds.delete(sessionId);
+              sessionScanHold.delete(sessionId);
+              syncSessionMeta(sessionId, true);
+            }
           }
         } else {
           const previousAttempts = hydrationFailures.get(hydrationKey)?.attempts ?? attempt;
@@ -2352,7 +2464,7 @@
             retryAt: Date.now() + delay
           });
 
-          if (attempts <= HYDRATION_MAX_ATTEMPTS) {
+          if (retry && attempts <= HYDRATION_MAX_ATTEMPTS) {
             setTimeout(() => tryHydrateFromApi(sessionId, attempts, options), delay);
           }
         }
@@ -2380,26 +2492,13 @@
 
       try {
         for (const candidate of resolveApiBase(sessionId).candidates) {
-          const url = new URL(
-            `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}`
-          );
-
-          if (candidate.directory) {
-            url.searchParams.set('location[directory]', candidate.directory);
-            if (!candidate.apiPrefix) url.searchParams.set('directory', candidate.directory);
-          }
-
-          const headers = {};
-          if (candidate.auth) headers.Authorization = candidate.auth;
-          if (!candidate.apiPrefix && candidate.directory) {
-            headers['x-opencode-directory'] = candidate.directory;
-          }
+          const { url, headers } = buildSessionRequest(candidate, sessionId);
 
           try {
-            const res = await nativeFetch(url.href, {
-              credentials: 'include',
-              headers
-            });
+            const res = await nativeFetch(
+              url.href,
+              getSessionFetchOptions(headers, 10000)
+            );
             if (!res.ok) continue;
             const ct = res.headers?.get('content-type') || '';
             if (!ct.includes('json')) continue;
@@ -2425,16 +2524,23 @@
     let ownEventController = null;
     let ownEventScope = null;
     let ownEventRetryTimer = 0;
+    let ownEventRetryDelay = 1000;
+    let ownEventWarned = false;
+    let ownEventStartedAt = 0;
 
     const stopOwnEventStream = () => {
       const controller = ownEventController;
       ownEventController = null;
       ownEventScope = null;
+      if (ownEventRetryTimer) {
+        clearTimeout(ownEventRetryTimer);
+        ownEventRetryTimer = 0;
+      }
       if (controller) controller.abort();
     };
 
     const scheduleOwnEventStream = (delay = 1500) => {
-      if (ownEventController || ownEventRetryTimer) return;
+      if (ownEventController || ownEventRetryTimer || tappedSseStreams > 0) return;
       ownEventRetryTimer = setTimeout(() => {
         ownEventRetryTimer = 0;
         startOwnEventStream();
@@ -2442,7 +2548,7 @@
     };
 
     const startOwnEventStream = () => {
-      if (ownEventController || tappedSseStreams > 0) return;
+      if (ownEventController || ownEventRetryTimer || tappedSseStreams > 0) return;
 
       const sessionId = getRouteSessionId();
       if (!sessionId) {
@@ -2464,6 +2570,7 @@
 
       ownEventController = controller;
       ownEventScope = scope;
+      ownEventStartedAt = Date.now();
 
       nativeFetch(url.href, {
         credentials: 'include',
@@ -2478,7 +2585,19 @@
         if (ownEventController !== controller) return;
         ownEventController = null;
         ownEventScope = null;
-        scheduleOwnEventStream(2000);
+
+        if (serverConnectedAt >= ownEventStartedAt) {
+          ownEventRetryDelay = 1000;
+          ownEventWarned = false;
+        } else {
+          if (!ownEventWarned) {
+            ownEventWarned = true;
+            console.warn('[OpenCode Minimap] event stream fallback failed; retrying with backoff');
+          }
+          ownEventRetryDelay = Math.min(Math.max(1000, ownEventRetryDelay * 2), 30000);
+        }
+
+        scheduleOwnEventStream(ownEventRetryDelay);
       }).catch(() => {});
     };
 
@@ -2488,43 +2607,124 @@
       bookmarksCache = new Set();
     };
 
-    const resyncCurrentSession = () => {
-      const sessionId = getRouteSessionId();
-      if (!sessionId) return;
+    // --- Reconcile after a commit or a reconnect ---
+    const reconcileTimers = new Map(); // `${scope}|${sessionId}` -> timer
+    const reconcileActive = new Set(); // `${scope}|${sessionId}`
+
+    const requestSessionReconcile = (sessionId, delay = 0) => {
+      if (!sessionId?.startsWith('ses_') || deletedSessions.has(sessionId)) return;
+
+      for (const [id, until] of sessionScanHold) {
+        if (until <= Date.now()) sessionScanHold.delete(id);
+      }
+
+      staleSessionIds.add(sessionId);
+      if (!sessionScanHold.has(sessionId)) {
+        sessionScanHold.set(sessionId, Date.now() + 10000);
+      }
 
       const key = `${getServerScope()}|${sessionId}`;
-      hydratedSessions.delete(key);
-      hydrationFailures.delete(key);
-      tryHydrateFromApi(sessionId, 0, { force: true, reconcile: true });
-      syncSessionMeta(sessionId, true);
-    };
+      if (reconcileActive.has(key) || reconcileTimers.has(key)) return;
+      reconcileActive.add(key);
 
-    onServerConnected = resyncCurrentSession;
+      const schedule = (wait) => {
+        if (wait <= 0) {
+          run();
+          return;
+        }
+        const timer = setTimeout(() => {
+          reconcileTimers.delete(key);
+          run();
+        }, wait);
+        reconcileTimers.set(key, timer);
+      };
 
-    onSessionCommit = (sessionId) => {
-      const key = `${getServerScope()}|${sessionId}`;
-      syncSessionMeta(sessionId, true);
+      const run = async () => {
+        reconcileTimers.delete(key);
 
-      let attempts = 0;
-      const reconcile = () => {
-        hydratedSessions.delete(key);
-        hydrationFailures.delete(key);
-
-        if (hydrateInFlight.has(key)) {
-          if (attempts++ >= 10) return;
-          setTimeout(reconcile, 1000);
+        if (deletedSessions.has(sessionId)) {
+          staleSessionIds.delete(sessionId);
+          sessionScanHold.delete(sessionId);
+          reconcileActive.delete(key);
           return;
         }
 
-        tryHydrateFromApi(sessionId, 0, { force: true, reconcile: true });
+        if (hydrateInFlight.has(key)) {
+          schedule(1000);
+          return;
+        }
+
+        hydratedSessions.delete(key);
+        hydrationFailures.delete(key);
+        await tryHydrateFromApi(sessionId, 0, {
+          force: true,
+          reconcile: true,
+          retry: false
+        });
+
+        if (!staleSessionIds.has(sessionId) || deletedSessions.has(sessionId)) {
+          reconcileActive.delete(key);
+          return;
+        }
+
+        const failure = hydrationFailures.get(key);
+        const wait = failure?.retryAt > Date.now()
+          ? Math.max(1000, failure.retryAt - Date.now())
+          : 5000;
+        schedule(wait);
       };
 
-      reconcile();
+      schedule(delay);
+    };
+
+    const markSessionsStale = () => {
+      for (const sessionId of sessionStore.keys()) staleSessionIds.add(sessionId);
+      const stored = readJsonStorage(STORAGE_TURNS_KEY, {});
+      for (const sessionId of Object.keys(stored)) {
+        if (sessionId.startsWith('ses_')) staleSessionIds.add(sessionId);
+      }
+    };
+
+    const resyncCurrentSession = () => {
+      markSessionsStale();
+      const sessionId = getRouteSessionId();
+      if (sessionId) requestSessionReconcile(sessionId);
+    };
+
+    onServerConnected = resyncCurrentSession;
+    onSessionCommit = (sessionId) => requestSessionReconcile(sessionId, 200);
+
+    onSessionPurged = (sessionId) => {
+      const suffix = `|${sessionId}`;
+      for (const key of [...hydratedSessions]) {
+        if (key.endsWith(suffix)) hydratedSessions.delete(key);
+      }
+      for (const key of [...hydrateInFlight]) {
+        if (key.endsWith(suffix)) hydrateInFlight.delete(key);
+      }
+      for (const key of [...hydrationFailures.keys()]) {
+        if (key.endsWith(suffix)) hydrationFailures.delete(key);
+      }
+      for (const key of [...sessionMetaSyncAt.keys()]) {
+        if (key.endsWith(suffix)) sessionMetaSyncAt.delete(key);
+      }
+      for (const key of [...sessionMetaInFlight]) {
+        if (key.endsWith(suffix)) sessionMetaInFlight.delete(key);
+      }
+      for (const [key, timer] of [...reconcileTimers]) {
+        if (!key.endsWith(suffix)) continue;
+        clearTimeout(timer);
+        reconcileTimers.delete(key);
+        reconcileActive.delete(key);
+      }
+      for (const key of [...reconcileActive]) {
+        if (key.endsWith(suffix)) reconcileActive.delete(key);
+      }
     };
 
     scheduleOwnEventStream(1200);
     setInterval(() => {
-      if (ownEventController || tappedSseStreams > 0) return;
+      if (ownEventController || ownEventRetryTimer || tappedSseStreams > 0) return;
       startOwnEventStream();
     }, 5000);
 
@@ -3164,8 +3364,12 @@
 
       // Гидратацию запускаем сразу: пока timeline переключается, API уже
       // может вернуть историю новой сессии.
-      tryHydrateFromApi(currentSessionId);
-      syncSessionMeta(currentSessionId);
+      if (staleSessionIds.has(currentSessionId)) {
+        requestSessionReconcile(currentSessionId);
+      } else {
+        tryHydrateFromApi(currentSessionId);
+        syncSessionMeta(currentSessionId);
+      }
 
       const timeline = resolveTimelineForRoute(routeKey);
       const vp = timeline ? findViewportForTimeline(timeline) : null;
@@ -3469,8 +3673,10 @@
     sessionReverts.clear();
     sessionEpochs.clear();
     deletedSessions.clear();
-    removedTurnIds.clear();
-    sessionCommitPending.clear();
+    terminalTurnIds.clear();
+    prunedTurnIds.clear();
+    staleSessionIds.clear();
+    sessionScanHold.clear();
     pendingAssistants.clear();
     turnOwners.clear();
     dirtySessions.clear();
@@ -3480,6 +3686,7 @@
     bufferedServerEvents.length = 0;
     dataUpdateSuppression = 0;
     dataUpdatePending = false;
+    serverConnectedAt = 0;
 
     if (persistTimer) {
       clearTimeout(persistTimer);

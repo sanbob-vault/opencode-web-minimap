@@ -10,7 +10,9 @@ const {
   extractContentText,
   cleanText,
   createSseParser,
+  isRelevantSseRecord,
   collectCommittedTurnIds,
+  planCommitCleanup,
   isLikelyOpenCodeRoute,
   getRouteSessionId,
   isBaseForCurrentServer,
@@ -355,4 +357,81 @@ test('collectCommittedTurnIds: fallback for turns without seq', () => {
     [...collectCommittedTurnIds(turns, 'msg_200', null)],
     ['msg_200', 'msg_300']
   );
+});
+
+test('createSseParser: CRLF split between chunks', () => {
+  const parser = createSseParser();
+
+  assert.deepEqual(parser('data: one\r'), []);
+  assert.deepEqual(parser('\ndata: two\r\n\r\n'), [
+    { type: 'message', data: 'one\ntwo' }
+  ]);
+});
+
+test('isRelevantSseRecord: filters text deltas before JSON.parse', () => {
+  assert.equal(
+    isRelevantSseRecord({
+      type: 'message',
+      data: '{"type":"session.revert.committed","data":{}}'
+    }),
+    true
+  );
+  assert.equal(
+    isRelevantSseRecord({
+      type: 'message',
+      data: '{"type":"session.text.delta","data":{"delta":"hello"}}'
+    }),
+    false
+  );
+  assert.equal(
+    isRelevantSseRecord({
+      type: 'session.revert.staged',
+      data: '{}'
+    }),
+    true
+  );
+});
+
+test('planCommitCleanup: cutoff keeps a prompt that raced into the cache', () => {
+  const turns = [
+    { id: 'msg_1', seq: 100 },
+    { id: 'msg_2', seq: 200 },
+    { id: 'msg_3', seq: 300 },
+    { id: 'msg_4', seq: 400 }
+  ];
+  const pending = new Map([
+    ['msg_a1', { seq: 250 }],
+    ['msg_a2', { seq: 450 }]
+  ]);
+
+  const plan = planCommitCleanup({
+    turns,
+    pending,
+    boundaryMessageID: 'msg_2',
+    orderKey: 200,
+    cutoff: 350
+  });
+
+  assert.deepEqual([...plan.turnIds], ['msg_2', 'msg_3']);
+  assert.deepEqual([...plan.pendingIds], ['msg_a1']);
+});
+
+test('planCommitCleanup: fork IDs are cleaned by order key', () => {
+  const turns = [
+    { id: 'msg_fork_4', seq: 4 },
+    { id: 'msg_fork_7', seq: 7 },
+    { id: 'msg_fork_585', seq: 585 },
+    { id: 'msg_fork_1000', seq: 1000 }
+  ];
+
+  const plan = planCommitCleanup({
+    turns,
+    pending: null,
+    boundaryMessageID: 'msg_fork_500',
+    orderKey: 500,
+    cutoff: 1200
+  });
+
+  assert.deepEqual([...plan.turnIds], ['msg_fork_585', 'msg_fork_1000']);
+  assert.deepEqual([...plan.pendingIds], []);
 });
