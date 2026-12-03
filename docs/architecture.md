@@ -15,7 +15,7 @@ DOM scan (viewport → timeline → rows)
   → extractUserTextFromRow / extractAssistantTextFromRow
   → upsertTurn (DOM-версия; API-текст имеет приоритет)
   → renderRail → ticks / popover / bookmarks
-  → click / Alt+↑↓ → location.hash = #message-<userMessageID>
+  → click → location.hash = #message-<userMessageID>
 ```
 
 ## Fetch-tap и API base
@@ -61,7 +61,7 @@ Probe независимо диагностирует пропавшие сел�
 - Порядок: ходы с `seq` идут по времени; ходы без `seq` — по `rowIndex/top/id`. Comparator не смешивает tier, чтобы не получить нетранзитивный порядок.
 - Финальный API-текст ассистента с `completed` имеет приоритет над DOM-версией; DOM может обновлять превью во время стриминга.
 - Rail показывает только ходы текущей `sessionId`; закладки хранятся per session.
-- Hotkey cursor (`cursorTurnId`) ставится кликом/focus/навигацией и сбрасывается при смене сессии. `is-active` означает «видим на экране», а не курсор.
+- `is-active` означает «видим на экране», а не курсор.
 
 ## Storage
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.2.0
+// @version      2.3.0
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -23,7 +23,6 @@
     side: 'left',            // 'left' или 'right' относительно области чата
     offsetX: 4,              // отступ от края чата (4px аккуратно ложится в левый gutter)
     minMessages: 1,          // минимум сообщений для показа шкалы
-    enableHotkeys: true,     // Alt + ArrowUp / Alt + ArrowDown
     hashRetryMs: 300,        // пауза перед проверкой/повтором hash-перехода
     hashRetryAttempts: 3,    // сколько раз повторить, если приложение сбросило hash
     maxCachedSessions: 30,   // максимум сессий в localStorage
@@ -43,7 +42,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.2.0';
+  const SCRIPT_VERSION = '2.3.0';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -1211,7 +1210,6 @@
     let viewport = null;
     let hoveredIndex = -1;
     let hoveredTurnId = null;
-    let cursorTurnId = null;
     let hideTimer = 0;
     let rescanTimer = 0;
     let rafScroll = 0;
@@ -1832,8 +1830,6 @@
 
       if (!turn?.id) return;
 
-      cursorTurnId = turn.id;
-
       if (index >= 0) {
         ensureTurnVisible(index);
         if (hoveredTurnId === turn.id && popover.classList.contains('is-open')) {
@@ -2113,7 +2109,6 @@
         stopHashRetry();
         currentSessionId = sid;
         currentServerScope = scope;
-        cursorTurnId = null;
         hidePopover();
         lastRenderedSig = '';
         resetProbe();
@@ -2195,17 +2190,13 @@
         btn.type = 'button';
         btn.className = 'oc-qnav-item';
         btn.setAttribute('aria-label', `Сообщение ${i + 1}`);
-        btn.setAttribute('aria-keyshortcuts', 'B');
 
         const bar = document.createElement('span');
         bar.className = 'oc-qnav-bar';
         btn.appendChild(bar);
 
         btn.addEventListener('mouseenter', () => showPopover(i));
-        btn.addEventListener('focus', () => {
-          cursorTurnId = orderedTurns[i]?.id ?? null;
-          showPopover(i);
-        });
+        btn.addEventListener('focus', () => showPopover(i));
         btn.addEventListener('click', () => navigateToTurn(i));
 
         frag.appendChild(btn);
@@ -2359,75 +2350,6 @@
       updateWave();
       refreshPopover();
     });
-
-    const isEditableTarget = (target) =>
-      target instanceof HTMLElement &&
-      (target.isContentEditable ||
-        /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) ||
-        Boolean(target.closest('[contenteditable="true"]')));
-
-    window.addEventListener('keydown', (e) => {
-      if (e.key.toLowerCase() !== 'b') return;
-      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-      if (e.defaultPrevented || e.isComposing || e.repeat) return;
-      if (isEditableTarget(e.target)) return;
-
-      const target = e.target;
-      if (!(target instanceof Element)) return;
-      const tick = target.closest('.oc-qnav-item');
-      if (!tick || !rail.contains(tick) || popover.contains(target)) return;
-
-      const index = itemButtons.indexOf(tick);
-      const turn = index >= 0 ? orderedTurns[index] : null;
-      if (!turn) return;
-
-      e.preventDefault();
-      const isNow = toggleBookmark(turn.id);
-      tick.classList.toggle('is-bookmarked', isNow);
-
-      if (hoveredTurnId === turn.id) {
-        popBookmarkBtn.classList.toggle('is-bookmarked', isNow);
-        popBookmarkBtn.setAttribute('aria-pressed', String(isNow));
-        popBookmarkSvg.setAttribute('fill', isNow ? 'currentColor' : 'none');
-      }
-
-      updateWave();
-    });
-
-    if (CONFIG.enableHotkeys) {
-      window.addEventListener('keydown', (e) => {
-        if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-        if (e.defaultPrevented || e.isComposing) return;
-        if (isEditableTarget(e.target)) return;
-
-        const dialog = document.querySelector('[role="dialog"]');
-        if (dialog && dialog.getClientRects().length > 0) return;
-        if (orderedTurns.length === 0) return;
-
-        const cursorIndex = cursorTurnId
-          ? orderedTurns.findIndex((t) => t.id === cursorTurnId)
-          : -1;
-
-        let currentIndex = -1;
-        if (cursorTurnId) {
-          // После ручного скролла старый cursor может быть уже не виден:
-          // тогда продолжаем от ближайшего к верху видимого хода.
-          currentIndex = cursorIndex >= 0 && itemButtons[cursorIndex]?.classList.contains('is-active')
-            ? cursorIndex
-            : itemButtons.findIndex((b) => b.hasAttribute('aria-current'));
-        }
-
-        const next = currentIndex === -1
-          ? (e.key === 'ArrowDown' ? 0 : orderedTurns.length - 1)
-          : e.key === 'ArrowDown'
-            ? Math.min(orderedTurns.length - 1, currentIndex + 1)
-            : Math.max(0, currentIndex - 1);
-
-        e.preventDefault();
-        navigateToTurn(next);
-      });
-    }
 
     // --- Наблюдение за DOM, темой и SPA-переходами ---
     const appRoot = document.getElementById('root') || document.body;
