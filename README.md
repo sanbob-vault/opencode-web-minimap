@@ -92,11 +92,11 @@ node --test
 
 Parser-тесты не требуют сборки: в конце parser-блока есть Node-only export, который не срабатывает в браузере.
 
+Автотесты покрывают только parser. Вручную не проверялись: Tampermonkey/Violentmonkey (установка, обновление, фокус), Firefox, реальный reverse proxy/path-префикс, light-тема на реальных фонах, touch/coarse pointer, undo revert, стриминг, сессии 500+ ходов, quota `localStorage`.
+
 ## Документация
 
-- [docs/architecture.md](docs/architecture.md) — поток данных, API/DOM-контракты, storage, probe.
-- [docs/testing.md](docs/testing.md) — окружение, baseline, acceptance, что ещё не проверено.
-- [docs/network-facts.md](docs/network-facts.md) — наблюдения по API base/auth/directory.
+- [docs/architecture.md](docs/architecture.md) — поток данных, API/DOM-контракты, инварианты, storage.
 
 ## Лицензия
 
