@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.3.4
+// @version      2.4.0
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -43,7 +43,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.3.4';
+  const SCRIPT_VERSION = '2.4.0';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -82,15 +82,28 @@
     ROW_TYPES.ignored.has(rowType);
 
   // --- Хранилище (в памяти + localStorage) ---
-  const STORAGE_TURNS_KEY = 'oc-qnav-turns-v2';
+  const STORAGE_TURNS_KEY = 'oc-qnav-turns-v3';
   const STORAGE_BOOKMARKS_KEY = 'oc-qnav-bookmarks-v2';
 
   /** @type {Map<string, Map<string, any>>} sessionId -> Map<msgId, turnObj> */
   const sessionStore = new Map();
   /** @type {Map<string, string>} message ID -> sessionId, подтверждённый API */
   const turnOwners = new Map();
-  /** @type {Map<string, string>} sessionId -> revert messageID (всё, что >= него, скрыто приложением) */
+  /**
+   * @type {Map<string, {messageID: string, orderKey: number|null, eventAt: number}>}
+   * sessionId -> staged revert boundary. `orderKey` is the boundary message's
+   * `time.created`; it is needed for commit cleanup because forked message IDs
+   * do not sort lexicographically (e.g. `..._7` > `..._585`).
+   */
   const sessionReverts = new Map();
+  /** @type {Map<string, number>} sessionId -> monotonically growing generation */
+  const sessionEpochs = new Map();
+  /** @type {Set<string>} sessions removed by `session.deleted` until page reload */
+  const deletedSessions = new Set();
+  /** @type {Map<string, Set<string>>} sessionId -> IDs removed by commit/cancel; a stale DOM row must not revive them */
+  const removedTurnIds = new Map();
+  /** @type {Map<string, number>} sessionId -> do not scan the DOM until this timestamp or a successful reconcile */
+  const sessionCommitPending = new Map();
   /** @type {Map<string, {baseUrl: string, origin: string, apiPrefix: string, directory: string|null, auth: string|null, updatedAt: number}>} `${serverScope}|${baseUrl}` */
   const apiMetaByBase = new Map();
   /** @type {Map<string, string>} `${serverScope}|${sessionId}` -> baseUrl */
@@ -103,8 +116,15 @@
   let tapInstalled = false;
   let tappedFetch = null;
   let onDataUpdated = null;
+  let onBookmarksUpdated = null;
+  let onServerConnected = null;
+  let onSessionCommit = null;
+  let onSseTapStart = null;
   let dataUpdateSuppression = 0;
   let dataUpdatePending = false;
+  let tappedSseStreams = 0;
+  /** @type {any[]} events seen before the script is confirmed as OpenCode */
+  const bufferedServerEvents = [];
 
   const notifyDataUpdated = () => {
     if (typeof onDataUpdated !== 'function') return;
@@ -123,8 +143,52 @@
     }
   };
 
-  const applySessionMeta = (sessionId, payload, responseBaseUrl) => {
+  const getSessionEpoch = (sessionId) => sessionEpochs.get(sessionId) || 0;
+
+  const bumpSessionEpoch = (sessionId) => {
+    const next = getSessionEpoch(sessionId) + 1;
+    sessionEpochs.set(sessionId, next);
+    return next;
+  };
+
+  const getRevertOrderKey = (sessionId, messageID) => {
+    const turn = getSessionMap(sessionId).get(messageID);
+    return Number.isFinite(turn?.seq) ? turn.seq : null;
+  };
+
+  const setSessionRevert = (sessionId, messageID, options = {}) => {
+    if (!sessionId || !messageID) return false;
+
+    const previous = sessionReverts.get(sessionId) || null;
+    const orderKey = Number.isFinite(options.orderKey)
+      ? options.orderKey
+      : getRevertOrderKey(sessionId, messageID);
+    const eventAt = Number.isFinite(options.eventAt) ? options.eventAt : Date.now();
+
+    if (previous && previous.messageID === messageID) {
+      let changed = false;
+      if (!Number.isFinite(previous.orderKey) && Number.isFinite(orderKey)) {
+        previous.orderKey = orderKey;
+        changed = true;
+      }
+      if (eventAt > previous.eventAt) {
+        previous.eventAt = eventAt;
+        changed = true;
+      }
+      if (!Number.isFinite(previous.orderKey)) warmRevertOrderKey(sessionId, messageID);
+      return changed;
+    }
+
+    sessionReverts.set(sessionId, { messageID, orderKey, eventAt });
+    if (!Number.isFinite(orderKey)) warmRevertOrderKey(sessionId, messageID);
+    return true;
+  };
+
+  const clearSessionRevert = (sessionId) => sessionReverts.delete(sessionId);
+
+  const applySessionMeta = (sessionId, payload, responseBaseUrl, requestedAt = Date.now()) => {
     if (!sessionId?.startsWith('ses_')) return false;
+    if (deletedSessions.has(sessionId)) return false;
 
     const meta = payload?.data && typeof payload.data === 'object'
       ? payload.data
@@ -150,23 +214,99 @@
 
     const revertId = meta.revert?.messageID || meta.revert?.messageId || null;
     const previous = sessionReverts.get(sessionId) || null;
-    if (previous === revertId) return false;
 
-    if (revertId) sessionReverts.set(sessionId, revertId);
-    else sessionReverts.delete(sessionId);
-    return true;
+    // A GET/PATCH started before a newer SSE event must not roll revert back.
+    if (previous && previous.eventAt > requestedAt) {
+      if ((previous.messageID || null) !== revertId) return false;
+    }
+
+    if (!revertId) {
+      if (!previous) return false;
+      clearSessionRevert(sessionId);
+      return true;
+    }
+
+    return setSessionRevert(sessionId, revertId, { eventAt: requestedAt });
   };
 
   const isRevertedTurn = (sessionId, messageId) => {
-    const revertId = sessionReverts.get(sessionId);
-    // ID сообщений OpenCode лексикографически упорядочены по времени.
-    return Boolean(revertId && messageId >= revertId);
+    const revert = sessionReverts.get(sessionId);
+    // Stage semantics match the app: it compares message IDs (`id < boundary`).
+    // Commit cleanup must not use this comparison — see collectCommittedTurnIds.
+    return Boolean(revert?.messageID && messageId >= revert.messageID);
   };
 
   const cleanText = (str, limit = 0) => {
     const s = (str || '').replace(/\s+/g, ' ').trim();
     if (!limit || s.length <= limit) return s;
     return s.slice(0, limit).trimEnd() + '…';
+  };
+
+  // Incremental SSE parser for the `/api/event` stream. It accepts arbitrary
+  // chunk boundaries and returns `{ type, data }` records as soon as a blank
+  // line terminates an event.
+  const createSseParser = () => {
+    let buffer = '';
+    let eventType = '';
+    let dataLines = [];
+
+    return (chunk) => {
+      buffer += String(chunk ?? '');
+      const events = [];
+
+      for (;;) {
+        const match = /\r\n|\n|\r/.exec(buffer);
+        if (!match) break;
+
+        const line = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+
+        if (line === '') {
+          if (dataLines.length > 0) {
+            events.push({
+              type: eventType || 'message',
+              data: dataLines.join('\n')
+            });
+          }
+          eventType = '';
+          dataLines = [];
+          continue;
+        }
+
+        if (line.startsWith(':')) continue;
+
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+
+        if (field === 'event') eventType = value;
+        else if (field === 'data') dataLines.push(value);
+      }
+
+      return events;
+    };
+  };
+
+  // Server-side commit deletes messages with `seq >= boundary.seq`; in forked
+  // sessions message IDs are not chronological, so prefer order keys and only
+  // fall back to ID comparison for entries without one.
+  const collectCommittedTurnIds = (turns, boundaryMessageID, orderKey) => {
+    const ids = new Set();
+    const hasOrder = Number.isFinite(orderKey);
+
+    for (const turn of turns || []) {
+      if (!turn?.id) continue;
+      const seq = Number.isFinite(turn.seq) ? turn.seq : null;
+
+      if (hasOrder && seq != null) {
+        if (seq >= orderKey) ids.add(turn.id);
+      } else if (String(turn.id) >= String(boundaryMessageID)) {
+        ids.add(turn.id);
+      }
+    }
+
+    return ids;
   };
 
   const trimTrailingSlash = (value) => (value.length > 1 ? value.replace(/\/+$/, '') : value);
@@ -457,6 +597,278 @@
     persistTimer = setTimeout(flushPersist, 450);
   };
 
+  const removeBookmarks = (sessionId, ids = null) => {
+    const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
+    const current = all[sessionId];
+    if (!Array.isArray(current)) return false;
+
+    if (ids === null) {
+      delete all[sessionId];
+    } else {
+      const next = current.filter((id) => !ids.has(id));
+      if (next.length === current.length) return false;
+      if (next.length > 0) all[sessionId] = next;
+      else delete all[sessionId];
+    }
+
+    writeJsonStorage(STORAGE_BOOKMARKS_KEY, all);
+    if (typeof onBookmarksUpdated === 'function') onBookmarksUpdated();
+    return true;
+  };
+
+  const purgeTurnIds = (sessionId, ids) => {
+    if (!sessionId || !ids || ids.size === 0) return false;
+
+    let removed = removedTurnIds.get(sessionId);
+    if (!removed) {
+      removed = new Set();
+      removedTurnIds.set(sessionId, removed);
+    }
+    for (const id of ids) removed.add(id);
+
+    const map = sessionStore.get(sessionId);
+    let changed = false;
+
+    if (map) {
+      for (const id of ids) {
+        if (map.delete(id)) changed = true;
+      }
+    }
+
+    for (const id of ids) {
+      if (turnOwners.get(id) === sessionId) {
+        turnOwners.delete(id);
+        changed = true;
+      }
+    }
+
+    const pending = pendingAssistants.get(sessionId);
+    if (pending) {
+      for (const id of ids) {
+        if (pending.delete(id)) changed = true;
+      }
+      if (pending.size === 0) pendingAssistants.delete(sessionId);
+    }
+
+    const bookmarksChanged = removeBookmarks(sessionId, ids);
+    if (changed) schedulePersist(sessionId);
+    if (changed || bookmarksChanged) notifyDataUpdated();
+    return changed || bookmarksChanged;
+  };
+
+  const purgeSession = (sessionId) => {
+    if (!sessionId) return false;
+
+    deletedSessions.add(sessionId);
+    bumpSessionEpoch(sessionId);
+
+    const map = sessionStore.get(sessionId);
+    const ids = new Set(map ? map.keys() : []);
+    sessionStore.delete(sessionId);
+    sessionReverts.delete(sessionId);
+    pendingAssistants.delete(sessionId);
+    removedTurnIds.delete(sessionId);
+    sessionCommitPending.delete(sessionId);
+    dirtySessions.delete(sessionId);
+
+    for (const [id, owner] of [...turnOwners]) {
+      if (owner === sessionId || ids.has(id)) turnOwners.delete(id);
+    }
+    for (const key of [...sessionApiBase.keys()]) {
+      if (key.endsWith(`|${sessionId}`)) sessionApiBase.delete(key);
+    }
+    for (const key of [...sessionMetaByKey.keys()]) {
+      if (key.endsWith(`|${sessionId}`)) sessionMetaByKey.delete(key);
+    }
+
+    const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+    if (Object.prototype.hasOwnProperty.call(all, sessionId)) {
+      delete all[sessionId];
+      writeJsonStorage(STORAGE_TURNS_KEY, all);
+    }
+
+    removeBookmarks(sessionId, null);
+    notifyDataUpdated();
+    return true;
+  };
+
+  const pruneTurnsNotInSession = (sessionId, seenIds, maxSeq = null) => {
+    if (!sessionId || !seenIds) return false;
+
+    const map = sessionStore.get(sessionId);
+    if (!map) return false;
+
+    const remove = new Set();
+    for (const [id, turn] of map) {
+      if (seenIds.has(id)) continue;
+      // Only prune turns the API could have returned. DOM-only or newer live
+      // turns are left alone; a full asc pass covers everything up to maxSeq.
+      if (!Number.isFinite(turn.seq)) continue;
+      if (Number.isFinite(maxSeq) && turn.seq > maxSeq) continue;
+      remove.add(id);
+    }
+
+    return remove.size > 0 ? purgeTurnIds(sessionId, remove) : false;
+  };
+
+  const commitSessionRevert = (sessionId, boundaryMessageID, eventCreated = null) => {
+    if (!sessionId || !boundaryMessageID) return false;
+
+    const map = getSessionMap(sessionId);
+    const cutoff = Number.isFinite(eventCreated) ? eventCreated : null;
+    const turnSnapshot = [...map.values()];
+    const pendingSnapshot = pendingAssistants.get(sessionId)
+      ? new Map(pendingAssistants.get(sessionId))
+      : null;
+    const revert = sessionReverts.get(sessionId);
+    const knownOrder = revert?.messageID === boundaryMessageID
+      ? revert.orderKey
+      : getRevertOrderKey(sessionId, boundaryMessageID);
+
+    // The server already deleted the messages, so stop hiding immediately.
+    // The snapshot below keeps a prompt sent right after commit out of cleanup.
+    clearSessionRevert(sessionId);
+    bumpSessionEpoch(sessionId);
+    // Until the post-commit history is reconciled, the DOM may still contain
+    // rows from the deleted projection. Do not let them back into the cache.
+    sessionCommitPending.set(sessionId, Date.now() + 10000);
+    if (typeof onSessionCommit === 'function') onSessionCommit(sessionId);
+
+    const finalize = (orderKey) => {
+      const resolved = Number.isFinite(orderKey) ? orderKey : null;
+      const beforeCutoff = (turn) =>
+        cutoff == null || !Number.isFinite(turn.seq) || turn.seq <= cutoff;
+      const ids = collectCommittedTurnIds(
+        turnSnapshot.filter(beforeCutoff),
+        boundaryMessageID,
+        resolved
+      );
+      if (ids.size > 0) purgeTurnIds(sessionId, ids);
+
+      if (pendingSnapshot) {
+        const stalePending = new Set();
+        for (const [assistantId, item] of pendingSnapshot) {
+          if (cutoff != null && Number.isFinite(item.seq) && item.seq > cutoff) continue;
+          if (resolved != null && Number.isFinite(item.seq)) {
+            if (item.seq >= resolved) stalePending.add(assistantId);
+          } else if (String(assistantId) >= String(boundaryMessageID)) {
+            stalePending.add(assistantId);
+          }
+        }
+
+        if (stalePending.size > 0) {
+          const pending = pendingAssistants.get(sessionId);
+          if (pending) {
+            for (const id of stalePending) pending.delete(id);
+            if (pending.size === 0) pendingAssistants.delete(sessionId);
+          }
+        }
+      }
+
+      notifyDataUpdated();
+    };
+
+    if (Number.isFinite(knownOrder)) {
+      finalize(knownOrder);
+      return true;
+    }
+
+    resolveRevertOrderKey(sessionId, boundaryMessageID)
+      .then((orderKey) => finalize(orderKey))
+      .catch(() => finalize(null));
+    return true;
+  };
+
+  const cancelInboxTurn = (sessionId, inboxID) => {
+    if (!sessionId || !inboxID) return false;
+
+    const removed = purgeTurnIds(sessionId, new Set([inboxID]));
+    if (!removed) notifyDataUpdated();
+    return true;
+  };
+
+  const dispatchServerEvent = (payload, fallbackType) => {
+    const type = typeof payload?.type === 'string' ? payload.type : fallbackType;
+    if (!type) return;
+
+    const data = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+    if (!data || typeof data !== 'object') return;
+
+    if (type === 'server.connected') {
+      if (typeof onServerConnected === 'function') onServerConnected();
+      return;
+    }
+
+    const sessionId = data.sessionID || data.sessionId;
+    if (!sessionId?.startsWith('ses_')) return;
+
+    if (type === 'session.revert.staged') {
+      const messageID = data.revert?.messageID || data.revert?.messageId || data.messageID;
+      if (messageID) {
+        bumpSessionEpoch(sessionId);
+        if (setSessionRevert(sessionId, messageID, { eventAt: Date.now() })) {
+          notifyDataUpdated();
+        }
+      }
+      return;
+    }
+
+    if (type === 'session.revert.cleared') {
+      bumpSessionEpoch(sessionId);
+      if (clearSessionRevert(sessionId)) notifyDataUpdated();
+      return;
+    }
+
+    if (type === 'session.revert.committed') {
+      const boundary = data.to || data.messageID;
+      const eventCreated = Number.isFinite(payload?.created) ? payload.created : null;
+      if (boundary) commitSessionRevert(sessionId, boundary, eventCreated);
+      return;
+    }
+
+    if (type === 'session.deleted') {
+      purgeSession(sessionId);
+      return;
+    }
+
+    if (type === 'session.created') {
+      deletedSessions.delete(sessionId);
+      sessionCommitPending.delete(sessionId);
+      return;
+    }
+
+    if (type === 'session.moved') {
+      const directory = data.location?.directory || data.directory;
+      const baseUrl = sessionApiBase.get(`${getServerScope()}|${sessionId}`);
+      if (typeof directory === 'string' && directory && baseUrl) {
+        sessionMetaByKey.set(`${getServerScope()}|${baseUrl}|${sessionId}`, {
+          directory,
+          updatedAt: Date.now()
+        });
+      }
+      return;
+    }
+
+    if (type === 'session.inbox.cancelled') {
+      if (data.inboxID) cancelInboxTurn(sessionId, data.inboxID);
+    }
+  };
+
+  const handleServerEvent = (payload, fallbackType) => {
+    if (!scriptEnabled) {
+      if (bufferedServerEvents.length < 500) {
+        bufferedServerEvents.push({ payload, fallbackType });
+      }
+      return;
+    }
+    dispatchServerEvent(payload, fallbackType);
+  };
+
+  const replayBufferedServerEvents = () => {
+    const events = bufferedServerEvents.splice(0);
+    for (const event of events) dispatchServerEvent(event.payload, event.fallbackType);
+  };
+
   // Запоминает, какой сессии API подтвердил message ID, и убирает
   // неподтверждённые копии этого ID из других сессий.
   const claimTurnOwner = (sessionId, id) => {
@@ -515,9 +927,21 @@
 
   const upsertTurn = (sessionId, id, patch) => {
     if (!sessionId || !id) return false;
+    if (deletedSessions.has(sessionId)) return false;
     if (!scriptEnabled && !isLikelyOpenCodeRoute()) return false;
 
-    if (isAuthoritativeTurn(patch)) {
+    const authoritative = isAuthoritativeTurn(patch);
+    const removed = removedTurnIds.get(sessionId);
+
+    if (removed?.has(id)) {
+      // A removed message must not be revived by a stale DOM row.
+      // A fresh authoritative API message clears the tombstone.
+      if (!authoritative) return false;
+      removed.delete(id);
+      if (removed.size === 0) removedTurnIds.delete(sessionId);
+    }
+
+    if (authoritative) {
       claimTurnOwner(sessionId, id);
     } else if (turnOwners.has(id) && turnOwners.get(id) !== sessionId) {
       return false;
@@ -703,6 +1127,8 @@
       extractPartsText,
       extractContentText,
       cleanText,
+      createSseParser,
+      collectCommittedTurnIds,
       isLikelyOpenCodeRoute,
       getRouteSessionId,
       isBaseForCurrentServer,
@@ -935,6 +1361,58 @@
     sessionApiBase.set(`${scope}|${info.sid}`, info.baseUrl);
   };
 
+  const isEventStreamUrl = (urlStr) => {
+    if (!urlStr || !urlStr.includes('event')) return false;
+    try {
+      const parsed = new URL(urlStr, location.origin);
+      return /\/event\/?$/.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  };
+
+  const consumeSseResponse = async (response, requestScope) => {
+    if (!response?.body || typeof response.body.getReader !== 'function') return;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const parser = createSseParser();
+
+    const dispatch = (records) => {
+      for (const record of records) {
+        if (requestScope !== getServerScope()) continue;
+        let payload;
+        try {
+          payload = JSON.parse(record.data);
+        } catch {
+          continue;
+        }
+        if (!payload || typeof payload !== 'object') continue;
+        handleServerEvent(payload, record.type);
+      }
+    };
+
+    try {
+      for (;;) {
+        if (!tapEnabled && !scriptEnabled) {
+          try {
+            await reader.cancel();
+          } catch { /* ignore */ }
+          return;
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        dispatch(parser(decoder.decode(value, { stream: true })));
+      }
+      dispatch(parser(decoder.decode()));
+    } catch {
+      /* stream aborted or server went away */
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch { /* ignore */ }
+    }
+  };
+
   const installFetchTap = () => {
     if (tapInstalled || !nativeFetch) return;
 
@@ -952,13 +1430,39 @@
         const info = getRequestBaseInfo(urlStr, init, input);
         rememberRequestBase(info, requestScope);
 
+        const requestedAt = Date.now();
+        const requestEpoch = info ? getSessionEpoch(info.sid) : 0;
+        const eventStream = isEventStreamUrl(urlStr);
         const promise = nativeFetch(input, init);
+
+        if (eventStream) {
+          promise.then((res) => {
+            if (!tapEnabled || !shouldTap()) return;
+            if (!res || !res.ok) return;
+            const ct = res.headers?.get('content-type') || '';
+            if (!ct.includes('text/event-stream')) return;
+
+            let clone;
+            try {
+              clone = res.clone();
+            } catch {
+              return;
+            }
+
+            tappedSseStreams += 1;
+            if (typeof onSseTapStart === 'function') onSseTapStart();
+            consumeSseResponse(clone, requestScope).finally(() => {
+              tappedSseStreams = Math.max(0, tappedSseStreams - 1);
+            });
+          }).catch(() => {});
+        }
 
         if (info?.isMessage) {
           promise.then((res) => {
             if (!tapEnabled || !shouldTap()) return;
             if (!res || !res.ok) return;
             if (requestScope !== getServerScope()) return;
+            if (requestEpoch !== getSessionEpoch(info.sid)) return;
             const ct = res.headers?.get('content-type') || '';
             if (!ct.includes('json')) return;
             res.clone().json().then((data) => ingestApiMessages(info.sid, data)).catch(() => {});
@@ -971,10 +1475,11 @@
             if (!tapEnabled || !shouldTap()) return;
             if (!res || !res.ok) return;
             if (requestScope !== getServerScope()) return;
+            if (requestEpoch !== getSessionEpoch(info.sid)) return;
             const ct = res.headers?.get('content-type') || '';
             if (!ct.includes('json')) return;
             res.clone().json().then((data) => {
-              if (applySessionMeta(info.sid, data, info.baseUrl)) notifyDataUpdated();
+              if (applySessionMeta(info.sid, data, info.baseUrl, requestedAt)) notifyDataUpdated();
             }).catch(() => {});
           }).catch(() => {});
         }
@@ -1054,6 +1559,84 @@
       directory: first?.directory ?? null,
       candidates
     };
+  };
+
+  const revertOrderRequests = new Map();
+
+  const resolveRevertOrderKey = (sessionId, messageID) => {
+    const requestKey = `${sessionId}|${messageID}`;
+    const existing = revertOrderRequests.get(requestKey);
+    if (existing) return existing;
+
+    const request = (async () => {
+      if (!nativeFetch || !sessionId?.startsWith('ses_') || !messageID?.startsWith('msg_')) {
+        return null;
+      }
+
+      for (const candidate of resolveApiBase(sessionId).candidates) {
+        const url = new URL(
+          `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageID)}`
+        );
+
+        if (candidate.directory) {
+          url.searchParams.set('location[directory]', candidate.directory);
+          if (!candidate.apiPrefix) url.searchParams.set('directory', candidate.directory);
+        }
+
+        const headers = {};
+        if (candidate.auth) headers.Authorization = candidate.auth;
+        if (!candidate.apiPrefix && candidate.directory) {
+          headers['x-opencode-directory'] = candidate.directory;
+        }
+
+        try {
+          const timeoutSignal =
+            typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+              ? AbortSignal.timeout(10000)
+              : undefined;
+          const res = await nativeFetch(url.href, {
+            credentials: 'include',
+            headers,
+            ...(timeoutSignal ? { signal: timeoutSignal } : {})
+          });
+          if (!res.ok) continue;
+          const ct = res.headers?.get('content-type') || '';
+          if (!ct.includes('json')) continue;
+
+          const payload = await res.json();
+          const raw = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+          const created = Number.isFinite(raw?.time?.created)
+            ? raw.time.created
+            : parseApiItem(raw)?.created;
+          if (Number.isFinite(created)) return created;
+        } catch {
+          /* try the next base */
+        }
+      }
+
+      return null;
+    })();
+
+    revertOrderRequests.set(requestKey, request);
+    request.then(() => {
+      if (revertOrderRequests.get(requestKey) === request) {
+        revertOrderRequests.delete(requestKey);
+      }
+    }, () => {
+      if (revertOrderRequests.get(requestKey) === request) {
+        revertOrderRequests.delete(requestKey);
+      }
+    });
+    return request;
+  };
+
+  const warmRevertOrderKey = (sessionId, messageID) => {
+    resolveRevertOrderKey(sessionId, messageID).then((orderKey) => {
+      if (!Number.isFinite(orderKey)) return;
+      const revert = sessionReverts.get(sessionId);
+      if (!revert || revert.messageID !== messageID || Number.isFinite(revert.orderKey)) return;
+      revert.orderKey = orderKey;
+    }).catch(() => {});
   };
 
   // --- Запуск UI после загрузки DOM ---
@@ -1576,6 +2159,12 @@
       if (timelineBindings.get(timeline) !== routeKey) return false;
       if (`${currentServerScope}|${currentSessionId}` !== routeKey) return false;
 
+      const commitHold = sessionCommitPending.get(currentSessionId);
+      if (commitHold) {
+        if (commitHold > Date.now()) return false;
+        sessionCommitPending.delete(currentSessionId);
+      }
+
       const rows = getVirtualRows(timeline);
       let changed = false;
 
@@ -1606,20 +2195,28 @@
     };
 
     // --- Догрузка истории из локального API (если fetch пропустили) ---
-    const tryHydrateFromApi = async (sessionId, attempt = 0) => {
+    const tryHydrateFromApi = async (sessionId, attempt = 0, options = {}) => {
       if (!sessionId?.startsWith('ses_')) return;
+      if (deletedSessions.has(sessionId)) return;
       if (!nativeFetch) return;
 
+      const reconcile = Boolean(options.reconcile);
+      const force = Boolean(options.force);
       const hydrationKey = `${getServerScope()}|${sessionId}`;
-      if (hydratedSessions.has(hydrationKey) || hydrateInFlight.has(hydrationKey)) return;
+      if (hydrateInFlight.has(hydrationKey)) return;
+      if (!force && hydratedSessions.has(hydrationKey)) return;
 
       const failure = hydrationFailures.get(hydrationKey);
       // Плановый retry (attempt > 0) не должен блокироваться собственным retryAt.
-      if (attempt === 0 && failure?.retryAt > Date.now()) return;
+      if (!force && attempt === 0 && failure?.retryAt > Date.now()) return;
 
       // Pending из desc-страниц мог быть привязан к неверному user при переходе
       // на asc-гидратацию. Asc-проход заново соберёт историю и разложит его сам.
       pendingAssistants.delete(sessionId);
+
+      const epochAtStart = getSessionEpoch(sessionId);
+      const seenUserIds = reconcile ? new Set() : null;
+      let maxSeqSeen = null;
 
       hydrateInFlight.add(hydrationKey);
       dataUpdateSuppression += 1;
@@ -1674,6 +2271,13 @@
               ...(timeoutSignal ? { signal: timeoutSignal } : {})
             });
 
+            // A commit/delete happened while this page was in flight. The
+            // response may still contain the removed messages.
+            if (getSessionEpoch(sessionId) !== epochAtStart) {
+              baseComplete = false;
+              break;
+            }
+
             const contentType = res.headers?.get('content-type') || '';
             const data = res.ok && contentType.includes('json')
               ? await res.json()
@@ -1687,14 +2291,34 @@
 
             baseWorked = true;
 
-            if (pageItems.length > 0) ingestApiMessages(sessionId, data);
+            if (pageItems.length > 0) {
+              if (seenUserIds) {
+                for (const item of pageItems) {
+                  const parsed = parseApiItem(item);
+                  if (parsed?.kind !== 'user') continue;
+                  seenUserIds.add(parsed.id);
+                  if (Number.isFinite(parsed.created)) {
+                    maxSeqSeen = maxSeqSeen == null
+                      ? parsed.created
+                      : Math.max(maxSeqSeen, parsed.created);
+                  }
+                }
+              }
+              ingestApiMessages(sessionId, data);
+            }
 
             cursor = data?.cursor?.next ?? null;
             page += 1;
 
-            // cursor.next может быть не-null на последней странице
-            if (pageItems.length === 0) break;
+            // cursor.next может быть не-null на последней странице; пустая
+            // страница означает конец, а не повод для ещё одного круга.
+            if (pageItems.length === 0) {
+              cursor = null;
+              break;
+            }
           } while (cursor && page < 20);
+
+          if (cursor) baseComplete = false;
 
           // Если base ответил валидным JSON, другие кандидаты не пробуем:
           // при неполной пагинации нужен retry, а не чужой base.
@@ -1712,6 +2336,10 @@
         if (success) {
           hydratedSessions.add(hydrationKey);
           hydrationFailures.delete(hydrationKey);
+          if (reconcile) {
+            pruneTurnsNotInSession(sessionId, seenUserIds, maxSeqSeen);
+            sessionCommitPending.delete(sessionId);
+          }
         } else {
           const previousAttempts = hydrationFailures.get(hydrationKey)?.attempts ?? attempt;
           const attempts = previousAttempts + 1;
@@ -1725,11 +2353,180 @@
           });
 
           if (attempts <= HYDRATION_MAX_ATTEMPTS) {
-            setTimeout(() => tryHydrateFromApi(sessionId, attempts), delay);
+            setTimeout(() => tryHydrateFromApi(sessionId, attempts, options), delay);
           }
         }
       }
     };
+
+    // --- Синхронизация метаданных сессии (fallback для revert) ---
+    const sessionMetaSyncAt = new Map();
+    const sessionMetaInFlight = new Set();
+
+    const syncSessionMeta = async (sessionId, force = false) => {
+      if (!sessionId?.startsWith('ses_') || !nativeFetch) return false;
+      if (deletedSessions.has(sessionId)) return false;
+
+      const syncKey = `${getServerScope()}|${sessionId}`;
+      if (sessionMetaInFlight.has(syncKey)) return false;
+
+      const lastSync = sessionMetaSyncAt.get(syncKey) || 0;
+      if (!force && Date.now() - lastSync < 5000) return false;
+
+      sessionMetaSyncAt.set(syncKey, Date.now());
+      sessionMetaInFlight.add(syncKey);
+      const requestedAt = Date.now();
+      const requestEpoch = getSessionEpoch(sessionId);
+
+      try {
+        for (const candidate of resolveApiBase(sessionId).candidates) {
+          const url = new URL(
+            `${candidate.baseUrl}/session/${encodeURIComponent(sessionId)}`
+          );
+
+          if (candidate.directory) {
+            url.searchParams.set('location[directory]', candidate.directory);
+            if (!candidate.apiPrefix) url.searchParams.set('directory', candidate.directory);
+          }
+
+          const headers = {};
+          if (candidate.auth) headers.Authorization = candidate.auth;
+          if (!candidate.apiPrefix && candidate.directory) {
+            headers['x-opencode-directory'] = candidate.directory;
+          }
+
+          try {
+            const res = await nativeFetch(url.href, {
+              credentials: 'include',
+              headers
+            });
+            if (!res.ok) continue;
+            const ct = res.headers?.get('content-type') || '';
+            if (!ct.includes('json')) continue;
+
+            const data = await res.json();
+            if (requestEpoch !== getSessionEpoch(sessionId)) return false;
+            if (applySessionMeta(sessionId, data, candidate.baseUrl, requestedAt)) {
+              notifyDataUpdated();
+            }
+            return true;
+          } catch {
+            /* try the next base */
+          }
+        }
+      } finally {
+        sessionMetaInFlight.delete(syncKey);
+      }
+
+      return false;
+    };
+
+    // --- Собственный SSE fallback, если поток приложения не был перехвачен ---
+    let ownEventController = null;
+    let ownEventScope = null;
+    let ownEventRetryTimer = 0;
+
+    const stopOwnEventStream = () => {
+      const controller = ownEventController;
+      ownEventController = null;
+      ownEventScope = null;
+      if (controller) controller.abort();
+    };
+
+    const scheduleOwnEventStream = (delay = 1500) => {
+      if (ownEventController || ownEventRetryTimer) return;
+      ownEventRetryTimer = setTimeout(() => {
+        ownEventRetryTimer = 0;
+        startOwnEventStream();
+      }, delay);
+    };
+
+    const startOwnEventStream = () => {
+      if (ownEventController || tappedSseStreams > 0) return;
+
+      const sessionId = getRouteSessionId();
+      if (!sessionId) {
+        scheduleOwnEventStream(3000);
+        return;
+      }
+
+      const candidate = resolveApiBase(sessionId).candidates[0];
+      if (!candidate) {
+        scheduleOwnEventStream(3000);
+        return;
+      }
+
+      const controller = new AbortController();
+      const scope = getServerScope();
+      const url = new URL(`${candidate.baseUrl}/event`);
+      const headers = {};
+      if (candidate.auth) headers.Authorization = candidate.auth;
+
+      ownEventController = controller;
+      ownEventScope = scope;
+
+      nativeFetch(url.href, {
+        credentials: 'include',
+        headers,
+        signal: controller.signal
+      }).then((res) => {
+        if (!res || !res.ok) throw new Error('event stream unavailable');
+        const ct = res.headers?.get('content-type') || '';
+        if (!ct.includes('text/event-stream')) throw new Error('event stream content-type');
+        return consumeSseResponse(res, scope);
+      }).finally(() => {
+        if (ownEventController !== controller) return;
+        ownEventController = null;
+        ownEventScope = null;
+        scheduleOwnEventStream(2000);
+      }).catch(() => {});
+    };
+
+    onSseTapStart = stopOwnEventStream;
+    onBookmarksUpdated = () => {
+      bookmarksSessionId = null;
+      bookmarksCache = new Set();
+    };
+
+    const resyncCurrentSession = () => {
+      const sessionId = getRouteSessionId();
+      if (!sessionId) return;
+
+      const key = `${getServerScope()}|${sessionId}`;
+      hydratedSessions.delete(key);
+      hydrationFailures.delete(key);
+      tryHydrateFromApi(sessionId, 0, { force: true, reconcile: true });
+      syncSessionMeta(sessionId, true);
+    };
+
+    onServerConnected = resyncCurrentSession;
+
+    onSessionCommit = (sessionId) => {
+      const key = `${getServerScope()}|${sessionId}`;
+      syncSessionMeta(sessionId, true);
+
+      let attempts = 0;
+      const reconcile = () => {
+        hydratedSessions.delete(key);
+        hydrationFailures.delete(key);
+
+        if (hydrateInFlight.has(key)) {
+          if (attempts++ >= 10) return;
+          setTimeout(reconcile, 1000);
+          return;
+        }
+
+        tryHydrateFromApi(sessionId, 0, { force: true, reconcile: true });
+      };
+
+      reconcile();
+    };
+
+    scheduleOwnEventStream(1200);
+    setInterval(() => {
+      if (ownEventController || tappedSseStreams > 0) return;
+      startOwnEventStream();
+    }, 5000);
 
     // --- Сортировка ходов в хронологическом порядке ---
     const getOrderedTurns = () => {
@@ -2358,11 +3155,17 @@
         hidePopover();
         lastRenderedSig = '';
         resetProbe();
+
+        if (ownEventScope && ownEventScope !== scope) {
+          stopOwnEventStream();
+          scheduleOwnEventStream(1000);
+        }
       }
 
       // Гидратацию запускаем сразу: пока timeline переключается, API уже
       // может вернуть историю новой сессии.
       tryHydrateFromApi(currentSessionId);
+      syncSessionMeta(currentSessionId);
 
       const timeline = resolveTimelineForRoute(routeKey);
       const vp = timeline ? findViewportForTimeline(timeline) : null;
@@ -2664,12 +3467,17 @@
 
     sessionStore.clear();
     sessionReverts.clear();
+    sessionEpochs.clear();
+    deletedSessions.clear();
+    removedTurnIds.clear();
+    sessionCommitPending.clear();
     pendingAssistants.clear();
     turnOwners.clear();
     dirtySessions.clear();
     apiMetaByBase.clear();
     sessionApiBase.clear();
     sessionMetaByKey.clear();
+    bufferedServerEvents.length = 0;
     dataUpdateSuppression = 0;
     dataUpdatePending = false;
 
@@ -2699,6 +3507,12 @@
     cleanupMisattributedTurns();
     schedulePersist();
     bootUi();
+    replayBufferedServerEvents();
+    for (const [sessionId, revert] of sessionReverts) {
+      if (!Number.isFinite(revert.orderKey)) {
+        warmRevertOrderKey(sessionId, revert.messageID);
+      }
+    }
   };
 
   const confirmOpenCode = () => {

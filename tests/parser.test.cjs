@@ -9,6 +9,8 @@ const {
   extractPartsText,
   extractContentText,
   cleanText,
+  createSseParser,
+  collectCommittedTurnIds,
   isLikelyOpenCodeRoute,
   getRouteSessionId,
   isBaseForCurrentServer,
@@ -278,4 +280,79 @@ test('pruneForeignDomTurns: keeps authoritative turns alongside DOM-only owner',
   assert.deepEqual(all.ses_a.items.map((item) => item.id), ['msg_x']);
   assert.deepEqual(all.ses_b.items.map((item) => item.id), ['msg_x']);
   assert.equal(result.owners.get('msg_x'), 'ses_a');
+});
+
+test('createSseParser: event record and chunk boundaries', () => {
+  const parser = createSseParser();
+
+  assert.deepEqual(parser('data: {"a":1}\n\n'), [
+    { type: 'message', data: '{"a":1}' }
+  ]);
+
+  assert.deepEqual(parser('event: session.revert.staged\ndata: {"a":'), []);
+  assert.deepEqual(parser('1}\n\n'), [
+    { type: 'session.revert.staged', data: '{"a":1}' }
+  ]);
+});
+
+test('createSseParser: CRLF, comments, multiline data and several events', () => {
+  const parser = createSseParser();
+  const records = parser(
+    ': keepalive\r\n' +
+    'event: session.revert.staged\r\n' +
+    'data: first\r\n' +
+    'data: second\r\n' +
+    '\r\n' +
+    'data: {"type":"server.connected"}\n\n'
+  );
+
+  assert.deepEqual(records, [
+    { type: 'session.revert.staged', data: 'first\nsecond' },
+    { type: 'message', data: '{"type":"server.connected"}' }
+  ]);
+});
+
+test('collectCommittedTurnIds: uses seq order instead of forked IDs', () => {
+  // OpenCode builds forked IDs as `${forkID}_${seq}` without padding, so
+  // `_7` sorts after `_585`, `_20`, `_1000`. Lexicographic comparison would
+  // delete the wrong turns. This is the case the order key exists for.
+  assert.equal('msg_fork_7' > 'msg_fork_585', true);
+  assert.equal('msg_fork_1000' > 'msg_fork_500', false);
+
+  const turns = [
+    { id: 'msg_fork_4', seq: 4 },
+    { id: 'msg_fork_7', seq: 7 },
+    { id: 'msg_fork_500', seq: 500 },
+    { id: 'msg_fork_585', seq: 585 },
+    { id: 'msg_fork_1000', seq: 1000 }
+  ];
+
+  assert.deepEqual(
+    [...collectCommittedTurnIds(turns, 'msg_fork_500', 500)],
+    ['msg_fork_500', 'msg_fork_585', 'msg_fork_1000']
+  );
+
+  // Without an order key the fallback is the same comparison the app uses.
+  assert.deepEqual(
+    [...collectCommittedTurnIds(turns, 'msg_fork_500', null)],
+    ['msg_fork_7', 'msg_fork_500', 'msg_fork_585']
+  );
+});
+
+test('collectCommittedTurnIds: fallback for turns without seq', () => {
+  const turns = [
+    { id: 'msg_100', seq: 100 },
+    { id: 'msg_200', seq: null },
+    { id: 'msg_300', seq: 300 }
+  ];
+
+  assert.deepEqual(
+    [...collectCommittedTurnIds(turns, 'msg_200', 200)],
+    ['msg_200', 'msg_300']
+  );
+
+  assert.deepEqual(
+    [...collectCommittedTurnIds(turns, 'msg_200', null)],
+    ['msg_200', 'msg_300']
+  );
 });

@@ -29,7 +29,9 @@ History is loaded from the local API, so the rail works with long sessions regar
 - Hover/focus on a tick opens a popover with the prompt and a response preview.
 - Click navigates to the message via `#message-<userMessageID>`; clicking again repeats the navigation.
 - Bookmarks are per session and stored in `localStorage`.
-- Revert is respected: turns hidden by the app are not shown.
+- Revert is live: staging, cancelling (`Redo`) and committing (`Undo` / sending a prompt) are picked up from the server event stream without a reload. Committed turns are removed from the cache, their bookmarks and pending replies are dropped.
+- Fork is live too: the child session gets its own tick history and does not inherit the parent's revert or bookmarks; the prompt it was forked from stays a composer draft until sent.
+- Deleting a session removes its rail cache and bookmarks; cancelling a queued prompt removes its tick.
 - Light/dark theme, `prefers-reduced-motion`, and `focus-visible` support.
 - On `pointer: coarse` the rail is hidden: 8–13 px ticks don't work for touch.
 
@@ -43,7 +45,7 @@ Edits to the installed script are overwritten by updates from the manager. If yo
 
 - Works only on `localhost`/`127.0.0.1`.
 - Sends no data anywhere: requests go only to the current local OpenCode server, using the same auth as the page.
-- Stores previews and bookmarks in `localStorage` under `oc-qnav-turns-v2` and `oc-qnav-bookmarks-v2`.
+- Stores previews and bookmarks in `localStorage` under `oc-qnav-turns-v3` and `oc-qnav-bookmarks-v2`.
 
 Details: [docs/architecture.md](docs/architecture.md).
 
@@ -51,7 +53,8 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 - **The rail didn't appear.** Open the DevTools console. The probe writes a single `[OpenCode Minimap] probe:` warning with the version, URL, title, and the list of missing selectors. This means OpenCode changed its DOM.
 - **401 / HTML instead of JSON.** Make sure you're actually on OpenCode and the server expects the same auth.
-- **Old turns are missing or stale.** Check whether a revert happened and whether the 150-turns-per-session limit was hit. To reset stored data, delete `oc-qnav-turns-v2` and `oc-qnav-bookmarks-v2` from this origin's localStorage.
+- **Old turns are missing or stale.** Check whether a revert was committed and whether the 150-turns-per-session limit was hit. To reset stored data, delete `oc-qnav-turns-v3` and `oc-qnav-bookmarks-v2` from this origin's localStorage.
+- **The rail stops updating after a revert.** Check the console for the fetch-tap warning. The script needs the `/api/event` stream; when it cannot tap the app's stream it opens its own. A reconnect triggers a full reconcile of the current session.
 - **After an OpenCode update nothing works.** OpenCode may have changed its DOM or startup markers; the script safely refuses to start until they are updated. Check the console warning.
 
 ## Limitations

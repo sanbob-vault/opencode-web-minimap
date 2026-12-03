@@ -1,15 +1,17 @@
 # Architecture
 
-`opencode-web-minimap.user.js` is a single-file userscript with no build step. It reads the local OpenCode API through a passive fetch-tap, scans the virtual timeline in the DOM, and renders a rail with message ticks. `@version` must match `SCRIPT_VERSION`; CI enforces this.
+`opencode-web-minimap.user.js` is a single-file userscript with no build step. It reads the local OpenCode API through a passive fetch-tap, subscribes to the server event stream, scans the virtual timeline in the DOM, and renders a rail with message ticks. `@version` must match `SCRIPT_VERSION`; CI enforces this.
 
 ## Data flow
 
 ```
 window.fetch (tap)
-  → parseApiItem / getApiList
-  → ingestApiMessages / applySessionMeta
-  → sessionStore (Map) + sessionReverts
-  → schedulePersist → localStorage (oc-qnav-turns-v2)
+  → GET /api/session/:id          → applySessionMeta
+  → GET /api/session/:id/message  → ingestApiMessages
+  → GET /api/event (SSE clone)    → handleServerEvent
+  → own SSE fallback              → handleServerEvent
+  → sessionStore + sessionReverts + deletedSessions
+  → schedulePersist → localStorage (oc-qnav-turns-v3)
 
 DOM scan (bound timeline → rows)
   → extractUserTextFromRow / extractAssistantTextFromRow
@@ -29,7 +31,46 @@ DOM scan (bound timeline → rows)
 - A candidate counts as working only if the response is `ok`, the `content-type` contains JSON, and `getApiList()` returned an array. If a base answered with valid JSON, the others are not tried.
 - `baseUrl` is stored in full (scheme + host + port + path prefix), without query/hash or a trailing `/`. `new URL(...).origin` is not sufficient as the sole identifier — it strips the path prefix.
 - `Authorization` is sent only to the resolved/observed base of the current `serverScope`; fallback candidates go without auth, with `credentials: 'include'`.
-- `applySessionMeta` stores `revert.messageID` and `data.location.directory` keyed by the base of the current server's response.
+- `applySessionMeta` stores `revert.messageID` and `data.location.directory` keyed by the base of the current server's response. The request start time is passed with the response: a GET/PATCH started before a newer SSE revert event cannot roll the state back.
+- Message responses capture the session generation before the request. A response that arrives after a revert commit or session delete is ignored, so it cannot resurrect removed turns.
+
+## Event stream
+
+- The existing `GET /api/event` response is cloned and read incrementally; the app still owns and consumes the original body. No second connection is opened while the app stream is observed.
+- The SSE parser handles arbitrary chunk boundaries, CRLF, comments, multi-line `data:` fields, and several events per chunk.
+- If no app stream has been observed, the script opens its own `/api/event` stream through the resolved API base and aborts it as soon as an app stream is tapped. A watchdog retries the fallback after a disconnect.
+- Events seen before OpenCode is confirmed are buffered in memory (capped at 500), then replayed after `bootUi`.
+- `server.connected` triggers a reconcile of the current session: full ascending hydration, removal of cached turns missing from the API, and a fresh session metadata GET.
+
+Events handled:
+
+| Event | Effect |
+|---|---|
+| `session.revert.staged` | store `{messageID, orderKey, eventAt}`; hide turns with `id >= boundary` |
+| `session.revert.cleared` | drop the staged revert; hidden turns reappear from cache |
+| `session.revert.committed` | drop the revert, snapshot cached turns, delete turns at or after the boundary by order key, then force a full reconcile to catch anything the snapshot missed |
+| `session.inbox.cancelled` | remove the tick, add a tombstone so a stale DOM row cannot revive it |
+| `session.inbox.enqueued` / `delivered` / `delivery.changed` | no synthetic tick; pending prompts appear only if the app renders a user row |
+| `session.deleted` | purge the session from memory and both storage keys; tombstone blocks DOM rescan |
+| `session.forked` | no cache copy: the child has new IDs and is hydrated independently |
+
+### Session actions
+
+| Action | OpenCode side | Rail behavior |
+|---|---|---|
+| Normal prompt | inbox → user message | new tick once the app/API exposes the user row |
+| Queue / steer / move to queue | inbox delivery state | no synthetic tick; follows the rendered user row |
+| Delete queued prompt | `session.inbox.cancelled` | tick removed, tombstone blocks a stale row |
+| Revert to here / Undo | staged revert | boundary and later turns hidden; cache kept |
+| Redo / cancel revert | cleared revert | hidden turns reappear |
+| Send after revert / compact | committed revert | boundary and later turns purged; bookmarks and pending replies dropped |
+| Fork from here / `/fork` | child session with new IDs | independent history; parent unchanged; no revert/bookmark inheritance; prompt stays a draft |
+| Delete session | `session.deleted` | memory, storage, bookmarks and revert purged |
+| Archive / rename | metadata events | rail unchanged |
+| Move session | `session.moved` | cached directory updated; rail unchanged |
+| Import / export | new session / JSON | normal hydration when opened |
+| Shell / skill / synthetic / model / agent / permission | non-user messages | ignored |
+| Interrupt / background / compact | execution or compaction message | no turn; compact still commits a staged revert |
 
 ## DOM contract
 
@@ -61,12 +102,17 @@ The probe independently diagnoses missing selectors: one warning per page/sessio
 
 - One turn per user message ID.
 - An assistant message is attached by `parentID`; if the user message is not loaded yet — by the closest preceding user message by `created`; otherwise it lands in `pendingAssistants`.
-- Revert: everything with `messageId >= revert.messageID` is hidden from the rail (OpenCode IDs sort lexicographically by time).
+- Staged revert follows the app: everything with `messageId >= revert.messageID` is hidden from the rail.
+- Commit cleanup follows the server: everything at or after the boundary is deleted. The rail uses the boundary message's `time.created` as the order key (the monotonic order exposed by the API) and compares IDs only for entries without a timestamp. When the boundary order key is unknown, it is fetched by message ID; if that fails, the ID comparison is used as a last resort.
+- Commit cleanup operates on a snapshot taken when the event arrives, so a prompt sent right after commit is not purged. Turns newer than the commit event timestamp are also excluded, which covers a prompt that raced into the cache. The boundary and everything after are removed from `pendingAssistants`, and orphan bookmarks are deleted.
+- Forked sessions copy settled history before the boundary under new IDs. Those IDs are `${forkEventID}_${seq}` without padding, so they are **not** lexicographically chronological (`..._7` sorts after `..._585`). The rail therefore never uses ID order for commit cleanup; it uses `seq`, and only compares IDs for entries without `seq`.
+- The child does not inherit `revert` or bookmarks. The selected prompt is a composer draft, not a message, so it gets no tick until sent.
 - Ordering: turns with `seq` sort by time; turns without `seq` sort by `rowIndex/top/id`. The comparator never mixes tiers, which would produce a non-transitive order.
 - A final assistant API text with `completed` takes priority over the DOM version; the DOM may refresh the preview during streaming.
 - The rail shows only turns of the current `sessionId`; bookmarks are stored per session.
 - The DOM scan only walks the timeline bound to the current session route. Rows from a neighboring OpenCode tab cannot leak into someone else's `sessionStore`.
 - A message ID has one authoritative owner — the session confirmed by the API (`fromApi`/`seq`). A DOM-only copy in another session is discarded, even if an older version of the script managed to save it.
+- A deleted, committed or cancelled-pending message has a tombstone: DOM rescans and stale responses cannot recreate it. A fresh authoritative API message clears the tombstone.
 - `is-active` means "visible on screen", not the cursor.
 
 ## Storage
@@ -75,7 +121,7 @@ The probe independently diagnoses missing selectors: one warning per page/sessio
 
 | Key | Schema |
 |---|---|
-| `oc-qnav-turns-v2` | `{ [sessionId]: { updatedAt, items: Turn[] } }` |
+| `oc-qnav-turns-v3` | `{ [sessionId]: { updatedAt, items: Turn[] } }` |
 | `oc-qnav-bookmarks-v2` | `{ [sessionId]: string[] }` |
 
 `Turn`:
@@ -101,6 +147,8 @@ Preview lengths in storage: user 120 chars, assistant 160. In the UI: user 220, 
 
 At startup and when loading a session from storage, a conservative cleanup runs: a DOM-only turn (`fromApi:false`, `seq:null`) is deleted if the same message ID is authoritatively confirmed for a different session. Entries without confirmation in another session are left alone.
 
+The turns key was bumped to `v3` because older caches can contain turns deleted by a revert commit that happened before the update. The old `oc-qnav-turns-v2` key is ignored and can be removed manually.
+
 `sessionStore`, `sessionReverts`, and bookmarks are currently keyed by `sessionId` only; full storage scoping per server is planned.
 
 ## Known fragility
@@ -111,6 +159,8 @@ At startup and when loading a session from storage, a conservative cleanup runs:
 - API base/proxy/path: the observed base wins, the decoded origin is the fallback. A real proxy/path has not been tested.
 - Multi-tab localStorage: read-modify-write across tabs can lose data.
 - Multi-server storage: `sessionStore`/bookmarks are not yet scoped per server; copying a session between servers can conflict.
+- The event stream is volatile: a slow consumer can overflow it and events during a disconnect are missed. The `server.connected` reconcile covers changes to projected history; a commit with no reconnect and no event is not detectable.
+- Forked message ID ordering is an upstream quirk. Staged revert intentionally matches the app's ID comparison, while commit cleanup matches the server's `seq` semantics; in a fork with a staged revert these can disagree.
 
 ## Development and testing
 
@@ -121,4 +171,4 @@ node --test
 
 `node --test` discovers `tests/parser.test.cjs`. On Node 24, `node --test tests/` does not accept a directory as an argument; use auto-discovery or `node --test tests/*.test.cjs`.
 
-Parser tests need no build step: the parser block ends with a Node-only export that never triggers in the browser. The tests cover the parser and storage cleanup, including the pure function that cleans cross-session DOM duplicates.
+Parser tests need no build step: the parser block ends with a Node-only export that never triggers in the browser. The tests cover the parser, the SSE parser, storage cleanup, and commit cleanup for forked IDs, including the pure function that cleans cross-session DOM duplicates.
