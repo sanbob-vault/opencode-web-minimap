@@ -1038,6 +1038,10 @@
         width: 12px;
         border-radius: 999px;
         background: var(--qnav-tick);
+        /* Отдельный слой: при дробном devicePixelRatio браузер иначе снапит
+           верх и низ каждой плашки независимо, и соседние тики выходят
+           на 1 device px толще/тоньше друг друга. */
+        will-change: transform;
         transition:
           width 150ms cubic-bezier(0.22, 1, 0.36, 1),
           background-color 140ms ease,
