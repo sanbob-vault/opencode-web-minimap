@@ -68,4 +68,4 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Copyright (c) 2026 sanbob-vault.
+MIT. See [LICENSE](LICENSE). Copyright (c) 2026 sanbobsan.
