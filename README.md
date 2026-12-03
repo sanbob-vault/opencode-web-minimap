@@ -27,7 +27,7 @@ History is loaded from the local API, so the rail works with long sessions regar
 - Rail with one tick per user message; synthetic/idle/model-switched/compaction entries don't count as turns.
 - OpenCode session tabs are isolated: prompts from neighboring tabs don't leak into the current rail.
 - Hover/focus on a tick opens a popover with the prompt and a response preview.
-- Click navigates to the message via `#message-<userMessageID>`; clicking again repeats the navigation.
+- Click writes `#message-<userMessageID>` via `history.replaceState` and dispatches `popstate`, so the app performs the scroll; the highlight appears once the message is actually visible. Clicking again re-highlights it and restores the position if it was scrolled away.
 - Bookmarks are per session and stored in `localStorage`.
 - Revert is live: staging, cancelling (`Redo`) and committing (`Undo` / sending a prompt) are picked up from the server event stream without a reload. Committed turns are removed from the cache, their bookmarks and pending replies are dropped.
 - Fork is live too: the child session gets its own tick history and does not inherit the parent's revert or bookmarks; the prompt it was forked from stays a composer draft until sent.
@@ -63,6 +63,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 - Desktop-first; at 150 turns the pitch is 8 px, so a 24×24 target size is not guaranteed.
 - Stored history is limited to 150 turns per session and 30 sessions.
 - Touch/coarse pointer: the rail is hidden; there is no simplified list yet.
+- Navigation uses `history.replaceState`: Back/Forward do not step through messages. If the app rejects the target (for example, after a revert), it clears the hash; the script neither retries nor scrolls manually.
 - Russian UI.
 - Firefox is not supported: its `@match` patterns do not allow ports.
 

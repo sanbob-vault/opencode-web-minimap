@@ -17,7 +17,8 @@ DOM scan (bound timeline → rows)
   → extractUserTextFromRow / extractAssistantTextFromRow
   → upsertTurn (DOM version; API text takes priority)
   → renderRail → ticks / popover / bookmarks
-  → click → location.hash = #message-<userMessageID>
+  → click → history.replaceState(#message-<userMessageID>) + popstate
+  (same-hash repeat: temporary unknown message-id resets the hash, then the target)
 ```
 
 ## Fetch-tap and API base
@@ -159,7 +160,7 @@ The turns key was bumped to `v3` because older caches can contain turns deleted 
 
 - DOM selectors are the main source of breakage on OpenCode updates; the probe only diagnoses.
 - Strong markers may be renamed; then the script does not start and the probe does not fire either — a deliberate trade-off for safety.
-- Hash navigation depends on the app handling `#message-*`; there is no manual-scroll fallback without verification.
+- Hash navigation depends on the app handling `#message-*`. The script writes the hash with `history.replaceState` and dispatches a synthetic `popstate` (a Solid Router contract that must be rechecked on OpenCode updates). The same-hash repeat relies on the app clearing a temporary unknown message-id before the target is re-applied. There is no retry and no manual-scroll fallback: an app-cleared target hash is treated as a rejection.
 - API base/proxy/path: the observed base wins, the decoded origin is the fallback. A real proxy/path has not been tested.
 - Multi-tab localStorage: read-modify-write across tabs can lose data.
 - Multi-server storage: `sessionStore`/bookmarks are not yet scoped per server; copying a session between servers can conflict.

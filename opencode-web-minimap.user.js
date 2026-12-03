@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.4.2
+// @version      2.4.3
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -23,13 +23,20 @@
     side: 'left',            // 'left' или 'right' относительно области чата
     offsetX: 4,              // отступ от края чата (4px аккуратно ложится в левый gutter)
     minMessages: 1,          // минимум сообщений для показа шкалы
-    hashRetryMs: 300,        // пауза перед проверкой/повтором hash-перехода
-    hashRetryAttempts: 3,    // сколько раз повторить, если приложение сбросило hash
+    verifyPollMs: 200,       // шаг проверки видимости после hash-перехода
+    verifyTimeoutMs: 6000,   // максимум ожидания истории и прокрутки
     timelineBindMs: 180,     // стабилизация нового timeline перед привязкой к сессии
     maxCachedSessions: 30,   // максимум сессий в localStorage
     userPreviewLimit: 220,
     assistantPreviewLimit: 280
   };
+
+  // Служебный hash, которого нет в истории сообщений. Нужен, чтобы
+  // заставить приложение сбросить уже активный hash и принять цель заново.
+  // 'z' больше 'm' в msg_*-id, поэтому приложение не пытается догружать
+  // историю, а сразу очищает hash.
+  const REPEAT_HASH_ID = 'zzzz-qnav-repeat';
+  const REPEAT_RESET_TIMEOUT_MS = 1000;
 
   const WAVE_WIDTHS = [28, 21, 15, 11];
   const WAVE_BASE = 8;
@@ -43,7 +50,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.4.2';
+  const SCRIPT_VERSION = '2.4.3';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -3030,26 +3037,39 @@
     };
 
     // --- Безопасная анимация найденного сообщения (без правки классов DOM) ---
-    const flashElement = (el) => {
-      if (!el || typeof el.animate !== 'function') return;
-      if (prefersReducedMotion()) return;
-      const target = el.querySelector(SELECTORS.sessionTurnMessage) || el;
+    const flashElement = (target) => {
+      if (!target || typeof target.animate !== 'function') return null;
       const isLight = document.documentElement.dataset.colorScheme === 'light';
       const tint = isLight ? 'rgba(37, 99, 235, 0.14)' : 'rgba(96, 165, 250, 0.16)';
       try {
-        target.animate(
+        return target.animate(
           [
             { backgroundColor: tint, borderRadius: '8px' },
             { backgroundColor: 'transparent', borderRadius: '8px' }
           ],
           { duration: 950, easing: 'ease-out' }
         );
-      } catch { /* ignore */ }
+      } catch {
+        return null;
+      }
+    };
+
+    const getFlashTarget = (row) =>
+      row.querySelector(SELECTORS.sessionTurnMessage) || row;
+
+    const isFlashTargetVisible = (target, vp) => {
+      const vpRect = vp.getBoundingClientRect();
+      const header = vp.querySelector(SELECTORS.sessionTitle);
+      const headerHeight = header instanceof HTMLElement ? header.offsetHeight : 0;
+      const rect = target.getBoundingClientRect();
+      return rect.width > 0
+        && rect.height > 0
+        && rect.bottom > vpRect.top + headerHeight
+        && rect.top < vpRect.bottom;
     };
 
     // --- Нативная hash-навигация: приложение само обрабатывает #message-<id> ---
-    const findTurnRow = (id) => {
-      const root = activeTimeline?.isConnected ? activeTimeline : null;
+    const findTurnRow = (id, root = activeTimeline?.isConnected ? activeTimeline : null) => {
       const byId = root
         ? root.querySelector(`#${CSS.escape(`message-${id}`)}`)
         : document.getElementById(`message-${id}`);
@@ -3060,49 +3080,27 @@
       );
     };
 
-    const flashWhenMounted = (id, timeoutMs = 2500) => {
-      const immediate = findTurnRow(id);
-      if (immediate) {
-        flashElement(immediate);
-        return;
-      }
-
-      const container = activeTimeline?.isConnected
-        ? activeTimeline
-        : document.querySelector(SELECTORS.timeline);
-      if (!container) return;
-
-      let timer = 0;
-      const observer = new MutationObserver(() => {
-        const row = findTurnRow(id);
-        if (!row) return;
-        observer.disconnect();
-        clearTimeout(timer);
-        flashElement(row);
-      });
-
-      observer.observe(container, { childList: true, subtree: true });
-      timer = setTimeout(() => observer.disconnect(), timeoutMs);
+    const getTurnView = (id) => {
+      const timeline = activeTimeline?.isConnected ? activeTimeline : null;
+      const vp = (timeline && findViewportForTimeline(timeline)) || findViewport();
+      const row = timeline ? findTurnRow(id, timeline) : null;
+      const target = row ? getFlashTarget(row) : null;
+      return {
+        target,
+        visible: !!(vp && target && isFlashTargetVisible(target, vp))
+      };
     };
 
-    const setMessageHash = (hash) => {
-      if (location.hash === hash) {
-        // Повторный клик по тому же тику: location.hash = hash не даст popstate.
-        // Сначала очищаем hash и уведомляем роутер, затем ставим снова.
-        history.replaceState(history.state, '', location.pathname + location.search);
-        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-
-        requestAnimationFrame(() => {
-          location.hash = hash;
-        });
-        return;
-      }
-
-      location.hash = hash;
+    // replaceState не создаёт запись истории: Back не листает сообщения.
+    // Popstate просит роутер применить новый hash.
+    const go = (url) => {
+      history.replaceState(history.state, '', url);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     };
 
     let hashNavToken = 0;
-    let stopHashRetry = () => {};
+    let activeFlash = null;
+    let cancelNavigation = () => {};
 
     const ensureTurnVisible = (index) => {
       const btn = itemButtons[index];
@@ -3131,27 +3129,14 @@
           refreshPopover();
         }
       }
-      stopHashRetry();
+      cancelNavigation();
 
       const hash = `#message-${turn.id}`;
       const token = ++hashNavToken;
-      let attempts = 0;
-      let cleaned = false;
-
-      const cleanup = () => {
-        if (cleaned) return;
-        cleaned = true;
-        vp?.removeEventListener('wheel', onInterrupt);
-        vp?.removeEventListener('pointerdown', onInterrupt);
-        vp?.removeEventListener('touchstart', onInterrupt);
-        window.removeEventListener('keydown', onKeyInterrupt);
-      };
-
-      const interrupt = () => {
-        if (token !== hashNavToken) return;
-        hashNavToken += 1;
-        cleanup();
-      };
+      const deadline = performance.now() + CONFIG.verifyTimeoutMs;
+      let done = false;
+      let pollTimer = 0;
+      let repeatRaf = 0;
 
       const onInterrupt = () => interrupt();
       const onKeyInterrupt = (e) => {
@@ -3161,43 +3146,122 @@
         }
       };
 
-      const vp = activeTimeline?.isConnected
+      const listenerVp = activeTimeline?.isConnected
         ? findViewportForTimeline(activeTimeline)
         : findViewport();
-      if (vp) {
-        vp.addEventListener('wheel', onInterrupt, { passive: true });
-        vp.addEventListener('pointerdown', onInterrupt, { passive: true });
-        vp.addEventListener('touchstart', onInterrupt, { passive: true });
-      }
-      window.addEventListener('keydown', onKeyInterrupt, { passive: true });
-      stopHashRetry = cleanup;
 
-      const verify = () => {
-        if (token !== hashNavToken) return;
-
-        // Приложение сбросило hash, пока догружало историю — повторяем.
-        if (location.hash !== hash) {
-          if (attempts++ < CONFIG.hashRetryAttempts) {
-            location.hash = hash;
-            setTimeout(verify, CONFIG.hashRetryMs);
-          } else {
-            cleanup();
-          }
-          return;
+      const removeInterruptListeners = () => {
+        if (listenerVp) {
+          listenerVp.removeEventListener('wheel', onInterrupt);
+          listenerVp.removeEventListener('pointerdown', onInterrupt);
+          listenerVp.removeEventListener('touchstart', onInterrupt);
         }
-
-        // Hash на месте; ждём, пока виртуализация смонтирует сообщение.
-        if (findTurnRow(turn.id) || attempts++ >= CONFIG.hashRetryAttempts) {
-          cleanup();
-          return;
-        }
-
-        setTimeout(verify, CONFIG.hashRetryMs);
+        window.removeEventListener('keydown', onKeyInterrupt);
       };
 
-      setMessageHash(hash);
-      flashWhenMounted(turn.id);
-      setTimeout(verify, CONFIG.hashRetryMs);
+      const stopPolling = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(pollTimer);
+        if (repeatRaf) {
+          cancelAnimationFrame(repeatRaf);
+          repeatRaf = 0;
+        }
+        removeInterruptListeners();
+      };
+
+      const cancel = () => {
+        stopPolling();
+        activeFlash?.cancel();
+        activeFlash = null;
+      };
+
+      const interrupt = () => {
+        if (token !== hashNavToken) return;
+        hashNavToken += 1;
+        cancel();
+      };
+
+      if (listenerVp) {
+        listenerVp.addEventListener('wheel', onInterrupt, { passive: true });
+        listenerVp.addEventListener('pointerdown', onInterrupt, { passive: true });
+        listenerVp.addEventListener('touchstart', onInterrupt, { passive: true });
+      }
+      window.addEventListener('keydown', onKeyInterrupt, { passive: true });
+      cancelNavigation = cancel;
+
+      const verify = () => {
+        if (done) return;
+        if (token !== hashNavToken) {
+          stopPolling();
+          return;
+        }
+
+        // Очистка hash приложением — это отказ, а не временная ошибка.
+        if (location.hash !== hash) {
+          stopPolling();
+          console.info('[OpenCode Minimap] hash изменён приложением, ожидание остановлено');
+          return;
+        }
+
+        const view = getTurnView(turn.id);
+        if (view.visible) {
+          activeFlash?.cancel();
+          activeFlash = flashElement(view.target);
+          stopPolling();
+          return;
+        }
+
+        if (performance.now() >= deadline) {
+          stopPolling();
+          console.warn(
+            `[OpenCode Minimap] сообщение ${turn.id} не стало видимым за ${CONFIG.verifyTimeoutMs} мс`
+          );
+          return;
+        }
+
+        pollTimer = setTimeout(verify, CONFIG.verifyPollMs);
+      };
+
+      const base = location.pathname + location.search;
+      if (location.hash !== hash) {
+        go(base + hash);
+        verify();
+        return;
+      }
+
+      // Роутер игнорирует неизменившийся hash. Если цель уже видна,
+      // достаточно подсветки. Иначе просим приложение сбросить hash через
+      // несуществующий message-id: он очищается сам, после чего цель снова
+      // становится настоящим изменением hash, и приложение выполняет seek.
+      if (getTurnView(turn.id).visible) {
+        verify();
+        return;
+      }
+
+      const sentinelHash = `#message-${REPEAT_HASH_ID}`;
+      go(base + sentinelHash);
+      const resetStarted = performance.now();
+      const waitForReset = () => {
+        if (done || token !== hashNavToken) return;
+        if (location.hash === '') {
+          go(base + hash);
+          verify();
+          return;
+        }
+        if (location.hash !== sentinelHash) {
+          stopPolling();
+          return;
+        }
+        if (performance.now() - resetStarted >= REPEAT_RESET_TIMEOUT_MS) {
+          stopPolling();
+          history.replaceState(history.state, '', base);
+          console.warn(`[OpenCode Minimap] не удалось сбросить hash для ${turn.id}`);
+          return;
+        }
+        repeatRaf = requestAnimationFrame(waitForReset);
+      };
+      waitForReset();
     };
 
     // --- Подписка на вьюпорт и рендер шкалы ---
@@ -3414,7 +3478,7 @@
       const routeKey = `${scope}|${sid}`;
       if (routeKey !== currentRouteKey) {
         hashNavToken += 1;
-        stopHashRetry();
+        cancelNavigation();
         currentSessionId = sid;
         currentServerScope = scope;
         currentRouteKey = routeKey;
