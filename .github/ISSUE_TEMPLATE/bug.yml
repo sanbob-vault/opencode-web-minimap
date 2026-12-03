@@ -1,18 +1,18 @@
 name: Bug report
-description: Сообщить о проблеме с OpenCode Web Minimap
+description: Report a problem with OpenCode Web Minimap
 title: "[bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Спасибо за отчёт. Пожалуйста, заполните версии и приложите warning от probe из console.
+        Thanks for reporting. Please fill in the versions and attach the probe warning from the console.
 
   - type: input
     id: opencode-version
     attributes:
-      label: Версия OpenCode
-      description: Вывод `opencode --version`
+      label: OpenCode version
+      description: Output of `opencode --version`
       placeholder: "2.2.6"
     validations:
       required: true
@@ -20,8 +20,8 @@ body:
   - type: input
     id: userscript-version
     attributes:
-      label: Версия userscript
-      description: Поле `@version` в установленном скрипте
+      label: Userscript version
+      description: The `@version` field of the installed script
       placeholder: "2.2.0"
     validations:
       required: true
@@ -29,8 +29,8 @@ body:
   - type: input
     id: browser
     attributes:
-      label: Браузер и менеджер userscript
-      description: Например, Chromium 156 + Tampermonkey 5.x или Firefox + Violentmonkey
+      label: Browser and userscript manager
+      description: For example, Chromium 156 + Tampermonkey 5.x or Firefox + Violentmonkey
       placeholder: "Chromium 156, Tampermonkey 5.x"
     validations:
       required: true
@@ -38,7 +38,7 @@ body:
   - type: input
     id: os
     attributes:
-      label: ОС
+      label: OS
       placeholder: "Linux / macOS / Windows"
     validations:
       required: true
@@ -46,21 +46,21 @@ body:
   - type: textarea
     id: steps
     attributes:
-      label: Шаги воспроизведения
-      description: Что открыли, куда нажали, что ожидали и что получили
+      label: Steps to reproduce
+      description: What you opened, what you clicked, what you expected, and what you got
       placeholder: |
-        1. Открыть ...
-        2. Нажать ...
-        3. Ожидалось ...
-        4. Получилось ...
+        1. Open ...
+        2. Click ...
+        3. Expected ...
+        4. Got ...
     validations:
       required: true
 
   - type: textarea
     id: console-warning
     attributes:
-      label: Console warning от probe
-      description: Скопируйте `[OpenCode Minimap] probe:` и соседние ошибки, если есть
+      label: Console warning from probe
+      description: Copy the `[OpenCode Minimap] probe:` line and any nearby errors
       render: text
     validations:
       required: false
@@ -68,15 +68,15 @@ body:
   - type: textarea
     id: screenshot
     attributes:
-      label: Скриншот или запись
-      description: Перетащите изображение/видео сюда, если проблема визуальная
+      label: Screenshot or recording
+      description: Drag an image/video here if the problem is visual
     validations:
       required: false
 
   - type: textarea
     id: extra
     attributes:
-      label: Дополнительный контекст
-      description: Network, настройки, особенности сервера (path-префикс, proxy, несколько серверов)
+      label: Additional context
+      description: Network, settings, server specifics (path prefix, proxy, multiple servers)
     validations:
       required: false
