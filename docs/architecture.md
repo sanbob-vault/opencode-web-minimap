@@ -20,6 +20,8 @@ DOM scan (bound timeline → rows)
 
 ## Fetch-tap and API base
 
+- The tap is installed only on `localhost`/`127.0.0.1` per `@match`.
+- The script sends no data to third parties: all requests go only to the current local server, for hydration.
 - The tap is installed at `document-start`. Until OpenCode is confirmed, on a likely session route only in-memory buffering is allowed; writing to `localStorage` happens only after `scriptEnabled = true`.
 - OpenCode is confirmed only by strong markers: `#oc-theme-preload-script`, `[data-opencode-mounted]`, `data-theme^="oc-"`. Route and title alone do not confirm.
 - If a strong marker appears later, boot retries up to 12 times every 250 ms. On failure the tap is disabled, in-memory state is cleared, and `window.fetch` is restored only when our wrapper is still on top.
@@ -109,3 +111,14 @@ At startup and when loading a session from storage, a conservative cleanup runs:
 - API base/proxy/path: the observed base wins, the decoded origin is the fallback. A real proxy/path has not been tested.
 - Multi-tab localStorage: read-modify-write across tabs can lose data.
 - Multi-server storage: `sessionStore`/bookmarks are not yet scoped per server; copying a session between servers can conflict.
+
+## Development and testing
+
+```bash
+node --check opencode-web-minimap.user.js
+node --test
+```
+
+`node --test` discovers `tests/parser.test.cjs`. On Node 24, `node --test tests/` does not accept a directory as an argument; use auto-discovery or `node --test tests/*.test.cjs`.
+
+Parser tests need no build step: the parser block ends with a Node-only export that never triggers in the browser. The tests cover the parser and storage cleanup, including the pure function that cleans cross-session DOM duplicates.
