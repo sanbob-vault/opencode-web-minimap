@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.4.1
+// @version      2.4.2
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -43,7 +43,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.4.1';
+  const SCRIPT_VERSION = '2.4.2';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -98,6 +98,7 @@
   const sessionReverts = new Map();
   /** @type {Map<string, number>} sessionId -> monotonically growing generation */
   const sessionEpochs = new Map();
+  let nextSessionEpoch = 1;
   const SESSION_EPOCH_LIMIT = 500;
   /** @type {Set<string>} sessions removed by `session.deleted` until page reload */
   const deletedSessions = new Set();
@@ -107,9 +108,10 @@
   const prunedTurnIds = new Map();
   /** @type {Set<string>} sessions that need a full reconcile before their cache can be trusted */
   const staleSessionIds = new Set();
-  /** @type {Map<string, number>} sessionId -> do not scan the DOM until this timestamp or a successful reconcile */
+  /** @type {Map<string, number>} sessionId -> hard deadline while DOM scanning must wait for reconcile */
   const sessionScanHold = new Map();
-  const TOMBSTONE_LIMIT = 2000;
+  const SCAN_HOLD_MS = 30000;
+  const SOFT_TOMBSTONE_LIMIT = 2000;
   /** @type {Map<string, {baseUrl: string, origin: string, apiPrefix: string, directory: string|null, auth: string|null, updatedAt: number}>} `${serverScope}|${baseUrl}` */
   const apiMetaByBase = new Map();
   /** @type {Map<string, string>} `${serverScope}|${sessionId}` -> baseUrl */
@@ -154,15 +156,13 @@
   const getSessionEpoch = (sessionId) => sessionEpochs.get(sessionId) || 0;
 
   const bumpSessionEpoch = (sessionId) => {
-    const next = getSessionEpoch(sessionId) + 1;
+    const next = nextSessionEpoch++;
     sessionEpochs.set(sessionId, next);
 
-    if (sessionEpochs.size > SESSION_EPOCH_LIMIT) {
-      for (const key of sessionEpochs.keys()) {
-        if (key === sessionId || sessionStore.has(key) || staleSessionIds.has(key)) continue;
-        sessionEpochs.delete(key);
-        break;
-      }
+    while (sessionEpochs.size > SESSION_EPOCH_LIMIT) {
+      const oldest = sessionEpochs.keys().next().value;
+      if (oldest === undefined) break;
+      sessionEpochs.delete(oldest);
     }
 
     return next;
@@ -382,6 +382,26 @@
     }
 
     return { turnIds, pendingIds };
+  };
+
+  const shouldHoldDomScan = ({ stale, holdUntil, now }) =>
+    Boolean(stale) && (!Number.isFinite(holdUntil) || holdUntil > now);
+
+  const nextReconcileDelay = (retryAt, now, fallback = 5000) => {
+    const remaining = Number.isFinite(retryAt) ? retryAt - now : 0;
+    return remaining > 0 ? Math.max(1000, remaining) : fallback;
+  };
+
+  const nextSseBackoff = ({
+    previous,
+    connected,
+    uptime,
+    min = 1000,
+    max = 30000,
+    stableMs = 5000
+  }) => {
+    if (connected && uptime >= stableMs) return min;
+    return Math.min(Math.max(min, previous * 2), max);
   };
 
   const trimTrailingSlash = (value) => (value.length > 1 ? value.replace(/\/+$/, '') : value);
@@ -691,14 +711,16 @@
     return true;
   };
 
-  const rememberTombstones = (map, sessionId, ids) => {
+  const rememberTombstones = (map, sessionId, ids, limit = SOFT_TOMBSTONE_LIMIT) => {
     let set = map.get(sessionId);
     if (!set) {
       set = new Set();
       map.set(sessionId, set);
     }
     for (const id of ids) set.add(id);
-    while (set.size > TOMBSTONE_LIMIT) set.delete(set.values().next().value);
+    if (Number.isFinite(limit)) {
+      while (set.size > limit) set.delete(set.values().next().value);
+    }
     return set;
   };
 
@@ -706,7 +728,12 @@
     if (!sessionId || !ids || ids.size === 0) return false;
 
     const terminal = options.terminal === true;
-    rememberTombstones(terminal ? terminalTurnIds : prunedTurnIds, sessionId, ids);
+    rememberTombstones(
+      terminal ? terminalTurnIds : prunedTurnIds,
+      sessionId,
+      ids,
+      terminal ? Infinity : SOFT_TOMBSTONE_LIMIT
+    );
     if (terminal) {
       const pruned = prunedTurnIds.get(sessionId);
       if (pruned) {
@@ -824,7 +851,7 @@
     staleSessionIds.add(sessionId);
     // Until the post-commit history is reconciled, the DOM may still contain
     // rows from the deleted projection. Do not let them back into the cache.
-    sessionScanHold.set(sessionId, Date.now() + 10000);
+    sessionScanHold.set(sessionId, Date.now() + SCAN_HOLD_MS);
     if (typeof onSessionCommit === 'function') onSessionCommit(sessionId);
 
     const finalize = (orderKey) => {
@@ -1216,6 +1243,9 @@
       isRelevantSseRecord,
       collectCommittedTurnIds,
       planCommitCleanup,
+      shouldHoldDomScan,
+      nextReconcileDelay,
+      nextSseBackoff,
       isLikelyOpenCodeRoute,
       getRouteSessionId,
       isBaseForCurrentServer,
@@ -2287,9 +2317,16 @@
       if (timelineBindings.get(timeline) !== routeKey) return false;
       if (`${currentServerScope}|${currentSessionId}` !== routeKey) return false;
 
-      const commitHold = sessionScanHold.get(currentSessionId);
-      if (commitHold) {
-        if (commitHold > Date.now()) return false;
+      const now = Date.now();
+      const holdUntil = sessionScanHold.get(currentSessionId);
+      if (shouldHoldDomScan({
+        stale: staleSessionIds.has(currentSessionId),
+        holdUntil,
+        now
+      })) {
+        return false;
+      }
+      if (Number.isFinite(holdUntil) && holdUntil <= now) {
         sessionScanHold.delete(currentSessionId);
       }
 
@@ -2556,48 +2593,74 @@
         return;
       }
 
-      const candidate = resolveApiBase(sessionId).candidates[0];
-      if (!candidate) {
+      const candidates = resolveApiBase(sessionId).candidates;
+      if (candidates.length === 0) {
         scheduleOwnEventStream(3000);
         return;
       }
 
       const controller = new AbortController();
       const scope = getServerScope();
-      const url = new URL(`${candidate.baseUrl}/event`);
-      const headers = {};
-      if (candidate.auth) headers.Authorization = candidate.auth;
-
       ownEventController = controller;
       ownEventScope = scope;
       ownEventStartedAt = Date.now();
 
-      nativeFetch(url.href, {
-        credentials: 'include',
-        headers,
-        signal: controller.signal
-      }).then((res) => {
-        if (!res || !res.ok) throw new Error('event stream unavailable');
+      const connect = async (index) => {
+        if (controller.signal.aborted) return;
+        if (index >= candidates.length) throw new Error('event stream unavailable');
+
+        const candidate = candidates[index];
+        const url = new URL(`${candidate.baseUrl}/event`);
+        const headers = {};
+        if (candidate.auth) headers.Authorization = candidate.auth;
+
+        let res;
+        try {
+          res = await nativeFetch(url.href, {
+            credentials: 'include',
+            headers,
+            signal: controller.signal
+          });
+        } catch {
+          return connect(index + 1);
+        }
+
+        if (!res || !res.ok) {
+          try { await res?.body?.cancel?.(); } catch { /* ignore */ }
+          return connect(index + 1);
+        }
+
         const ct = res.headers?.get('content-type') || '';
-        if (!ct.includes('text/event-stream')) throw new Error('event stream content-type');
+        if (!ct.includes('text/event-stream')) {
+          try { await res.body?.cancel?.(); } catch { /* ignore */ }
+          return connect(index + 1);
+        }
+
         return consumeSseResponse(res, scope);
-      }).finally(() => {
+      };
+
+      connect(0).finally(() => {
         if (ownEventController !== controller) return;
         ownEventController = null;
         ownEventScope = null;
 
-        if (serverConnectedAt >= ownEventStartedAt) {
-          ownEventRetryDelay = 1000;
+        const connected = serverConnectedAt >= ownEventStartedAt;
+        const uptime = connected ? Date.now() - serverConnectedAt : 0;
+        const next = nextSseBackoff({
+          previous: ownEventRetryDelay,
+          connected,
+          uptime
+        });
+
+        if (next === 1000) {
           ownEventWarned = false;
-        } else {
-          if (!ownEventWarned) {
-            ownEventWarned = true;
-            console.warn('[OpenCode Minimap] event stream fallback failed; retrying with backoff');
-          }
-          ownEventRetryDelay = Math.min(Math.max(1000, ownEventRetryDelay * 2), 30000);
+        } else if (!ownEventWarned) {
+          ownEventWarned = true;
+          console.warn('[OpenCode Minimap] event stream fallback failed; retrying with backoff');
         }
 
-        scheduleOwnEventStream(ownEventRetryDelay);
+        ownEventRetryDelay = next;
+        scheduleOwnEventStream(next);
       }).catch(() => {});
     };
 
@@ -2620,7 +2683,7 @@
 
       staleSessionIds.add(sessionId);
       if (!sessionScanHold.has(sessionId)) {
-        sessionScanHold.set(sessionId, Date.now() + 10000);
+        sessionScanHold.set(sessionId, Date.now() + SCAN_HOLD_MS);
       }
 
       const key = `${getServerScope()}|${sessionId}`;
@@ -2642,36 +2705,44 @@
       const run = async () => {
         reconcileTimers.delete(key);
 
-        if (deletedSessions.has(sessionId)) {
-          staleSessionIds.delete(sessionId);
-          sessionScanHold.delete(sessionId);
+        if (deletedSessions.has(sessionId) || !staleSessionIds.has(sessionId)) {
+          if (deletedSessions.has(sessionId)) {
+            staleSessionIds.delete(sessionId);
+            sessionScanHold.delete(sessionId);
+          }
           reconcileActive.delete(key);
           return;
         }
 
-        if (hydrateInFlight.has(key)) {
-          schedule(1000);
-          return;
+        try {
+          if (hydrateInFlight.has(key)) {
+            schedule(1000);
+            return;
+          }
+
+          hydratedSessions.delete(key);
+          hydrationFailures.delete(key);
+          await tryHydrateFromApi(sessionId, 0, {
+            force: true,
+            reconcile: true,
+            retry: false
+          });
+
+          if (!staleSessionIds.has(sessionId) || deletedSessions.has(sessionId)) {
+            reconcileActive.delete(key);
+            return;
+          }
+
+          const failure = hydrationFailures.get(key);
+          schedule(nextReconcileDelay(failure?.retryAt, Date.now()));
+        } catch (error) {
+          console.warn('[OpenCode Minimap] reconcile failed:', error);
+          if (!staleSessionIds.has(sessionId) || deletedSessions.has(sessionId)) {
+            reconcileActive.delete(key);
+            return;
+          }
+          schedule(5000);
         }
-
-        hydratedSessions.delete(key);
-        hydrationFailures.delete(key);
-        await tryHydrateFromApi(sessionId, 0, {
-          force: true,
-          reconcile: true,
-          retry: false
-        });
-
-        if (!staleSessionIds.has(sessionId) || deletedSessions.has(sessionId)) {
-          reconcileActive.delete(key);
-          return;
-        }
-
-        const failure = hydrationFailures.get(key);
-        const wait = failure?.retryAt > Date.now()
-          ? Math.max(1000, failure.retryAt - Date.now())
-          : 5000;
-        schedule(wait);
       };
 
       schedule(delay);
@@ -3672,6 +3743,7 @@
     sessionStore.clear();
     sessionReverts.clear();
     sessionEpochs.clear();
+    nextSessionEpoch = 1;
     deletedSessions.clear();
     terminalTurnIds.clear();
     prunedTurnIds.clear();

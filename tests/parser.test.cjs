@@ -13,6 +13,9 @@ const {
   isRelevantSseRecord,
   collectCommittedTurnIds,
   planCommitCleanup,
+  shouldHoldDomScan,
+  nextReconcileDelay,
+  nextSseBackoff,
   isLikelyOpenCodeRoute,
   getRouteSessionId,
   isBaseForCurrentServer,
@@ -434,4 +437,39 @@ test('planCommitCleanup: fork IDs are cleaned by order key', () => {
 
   assert.deepEqual([...plan.turnIds], ['msg_fork_585', 'msg_fork_1000']);
   assert.deepEqual([...plan.pendingIds], []);
+});
+
+test('shouldHoldDomScan: stale sessions hold the scan until the hard deadline', () => {
+  const now = 1000;
+
+  assert.equal(shouldHoldDomScan({ stale: true, holdUntil: 2000, now }), true);
+  assert.equal(shouldHoldDomScan({ stale: true, holdUntil: 900, now }), false);
+  assert.equal(shouldHoldDomScan({ stale: false, holdUntil: 2000, now }), false);
+  assert.equal(shouldHoldDomScan({ stale: true, holdUntil: null, now }), true);
+});
+
+test('nextReconcileDelay: respects retryAt and enforces a minimum', () => {
+  assert.equal(nextReconcileDelay(4000, 1000), 3000);
+  assert.equal(nextReconcileDelay(1200, 1000), 1000);
+  assert.equal(nextReconcileDelay(500, 1000), 5000);
+  assert.equal(nextReconcileDelay(undefined, 1000, 7000), 7000);
+});
+
+test('nextSseBackoff: resets only after a stable connection', () => {
+  assert.equal(
+    nextSseBackoff({ previous: 1000, connected: false, uptime: 0 }),
+    2000
+  );
+  assert.equal(
+    nextSseBackoff({ previous: 1000, connected: true, uptime: 1000 }),
+    2000
+  );
+  assert.equal(
+    nextSseBackoff({ previous: 8000, connected: true, uptime: 5000 }),
+    1000
+  );
+  assert.equal(
+    nextSseBackoff({ previous: 20000, connected: false, uptime: 0 }),
+    30000
+  );
 });

@@ -39,10 +39,10 @@ DOM scan (bound timeline → rows)
 - The existing `GET /api/event` response is cloned and read incrementally; the app still owns and consumes the original body. No second connection is opened while the app stream is observed.
 - The SSE parser handles arbitrary chunk boundaries, CRLF, comments, multi-line `data:` fields, and several events per chunk. A trailing `\r` is held until the next chunk so a split CRLF is not treated as two line breaks.
 - Records are filtered by event type before `JSON.parse`; text/tool/usage deltas never allocate a payload object. Only relevant events reach the in-memory pre-boot buffer (capped at 200).
-- If no app stream has been observed, the script opens its own `/api/event` stream through the resolved API base and aborts it as soon as an app stream is tapped. A watchdog retries with exponential backoff (1 → 30 s) and logs one warning per failure streak.
+- If no app stream has been observed, the script opens its own `/api/event` stream through the resolved API base (trying every candidate base) and aborts it as soon as an app stream is tapped. A watchdog retries with exponential backoff (1 → 30 s), reset only after a stable connection (≥5 s uptime), and logs one warning per failure streak.
 - Events seen before OpenCode is confirmed are buffered in memory, then replayed after `bootUi`.
 - A handler error is logged once and does not kill the stream; a closed/aborted clone is cancelled and its reader lock is released.
-- `server.connected` marks every known cached session stale. The current session is reconciled immediately; a background session is reconciled the next time it is opened. Reconcile retries when a hydration is already in flight and backs off on failure.
+- `server.connected` marks every known cached session stale. The current session is reconciled immediately; a background session is reconciled the next time it is opened. Reconcile retries when a hydration is already in flight and backs off on failure. DOM scans stay paused for a stale session until reconcile succeeds or a 30 s hard deadline expires.
 
 Events handled:
 
@@ -104,7 +104,8 @@ The probe independently diagnoses missing selectors: one warning per page/sessio
 
 - One turn per user message ID.
 - An assistant message is attached by `parentID`; if the user message is not loaded yet — by the closest preceding user message by `created`; otherwise it lands in `pendingAssistants`.
-- Staged revert follows the app: everything with `messageId >= revert.messageID` is hidden from the rail. This is deliberate: OpenCode 2.2.6–2.4.x renders its timeline through `visibleTimelineMessages()` (`packages/app/src/session/timeline/controller-projection.ts`), which filters `message.id < revertMessageID`. Forked IDs are not chronological there either; matching the app matters more than “fixing” the upstream quirk in the rail.
+- Staged revert follows the app: everything with `messageId >= revert.messageID` is hidden from the rail. This is deliberate: OpenCode 2.2.6–2.4.x renders its timeline through `visibleTimelineMessages()` (`packages/app/src/session/timeline/controller-projection.ts`), which filters `message.id < revertMessageID`. Forked IDs are not chronological there either; matching the app matters more than “fixing” the upstream quirk in the rail. The client store's `session.revert.committed` handler is a different path: it splices local rows with `id >= to` in `solid-DT7DNceT.js`. The rail intentionally follows the server's commit order instead, so a forked session can transiently differ until the client refetches.
+- Durable projectors run inside the bus transaction before `notify()`/publish (`packages/core/src/bus.ts`, `commitDurableEvent`). A session GET that starts after an SSE revert event therefore sees the committed projection; only requests started before the event need the request-time/epoch guards.
 - Commit cleanup follows the server: everything at or after the boundary is deleted. The rail uses the boundary message's `time.created` as the order key (the monotonic order exposed by the API) and compares IDs only for entries without a timestamp. When the boundary order key is unknown, it is fetched by message ID; if that fails, the ID comparison is used as a last resort.
 - Commit cleanup operates on a snapshot taken when the event arrives, so a prompt sent right after commit is not purged. Turns newer than the commit event timestamp are also excluded, which covers a prompt that raced into the cache. The boundary and everything after are removed from `pendingAssistants`, and orphan bookmarks are deleted.
 - Committed and cancelled IDs get terminal tombstones: neither a stale DOM row nor a later API response can revive them. IDs pruned only by a reconcile get soft tombstones, which a fresh authoritative API turn may clear.
@@ -115,7 +116,7 @@ The probe independently diagnoses missing selectors: one warning per page/sessio
 - The rail shows only turns of the current `sessionId`; bookmarks are stored per session.
 - The DOM scan only walks the timeline bound to the current session route. Rows from a neighboring OpenCode tab cannot leak into someone else's `sessionStore`.
 - A message ID has one authoritative owner — the session confirmed by the API (`fromApi`/`seq`). A DOM-only copy in another session is discarded, even if an older version of the script managed to save it.
-- A deleted, committed or cancelled-pending message has a terminal tombstone; a reconciled-away message has a soft tombstone. DOM rescans cannot recreate terminal IDs, and a stale API response cannot either. A fresh authoritative API message may clear a soft tombstone only.
+- A deleted, committed or cancelled-pending message has a terminal tombstone; terminal IDs are kept for the page lifetime. A reconciled-away message has a soft tombstone, capped at 2000 most recent IDs per session. DOM rescans cannot recreate terminal IDs, and a stale API response cannot either. A fresh authoritative API message may clear a soft tombstone only.
 - `is-active` means "visible on screen", not the cursor.
 
 ## Storage
@@ -174,4 +175,4 @@ node --test
 
 `node --test` discovers `tests/parser.test.cjs`. On Node 24, `node --test tests/` does not accept a directory as an argument; use auto-discovery or `node --test tests/*.test.cjs`.
 
-Parser tests need no build step: the parser block ends with a Node-only export that never triggers in the browser. The tests cover the parser, SSE chunk/CRLF handling, SSE prefiltering, storage cleanup, commit planning for forked IDs, cutoff preservation, and the pure function that cleans cross-session DOM duplicates.
+Parser tests need no build step: the parser block ends with a Node-only export that never triggers in the browser. The tests cover the parser, SSE chunk/CRLF handling, SSE prefiltering, storage cleanup, commit planning for forked IDs, cutoff preservation, DOM-scan hold gating, reconcile delay bounds, SSE backoff, and the pure function that cleans cross-session DOM duplicates.
