@@ -11,7 +11,8 @@ const {
   cleanText,
   isLikelyOpenCodeRoute,
   getRouteSessionId,
-  isBaseForCurrentServer
+  isBaseForCurrentServer,
+  pruneForeignDomTurns
 } = require('../opencode-web-minimap.user.js');
 
 test('parseApiItem: v2 user', () => {
@@ -199,4 +200,82 @@ test('isBaseForCurrentServer: origin and segment boundaries', () => {
     isBaseForCurrentServer('https://a/api?foo=1', 'https://a', 'https://a'),
     true
   );
+});
+
+test('pruneForeignDomTurns: drops DOM-only turn confirmed for another session', () => {
+  const all = {
+    ses_owner: {
+      updatedAt: 1,
+      items: [{ id: 'msg_x', seq: 10, fromApi: true, userText: 'owner' }]
+    },
+    ses_leak: {
+      updatedAt: 2,
+      items: [{ id: 'msg_x', seq: null, fromApi: false, userText: 'leak' }]
+    }
+  };
+
+  const result = pruneForeignDomTurns(all);
+
+  assert.equal(result.changed, true);
+  assert.deepEqual(all.ses_owner.items.map((item) => item.id), ['msg_x']);
+  assert.deepEqual(all.ses_leak.items, []);
+  assert.equal(result.owners.get('msg_x'), 'ses_owner');
+});
+
+test('pruneForeignDomTurns: keeps DOM-only turn without authoritative owner', () => {
+  const all = {
+    ses_local: {
+      updatedAt: 1,
+      items: [
+        { id: 'msg_local', seq: null, fromApi: false, userText: 'local' },
+        { id: 'msg_known', seq: null, fromApi: false, userText: 'still local' }
+      ]
+    }
+  };
+
+  const result = pruneForeignDomTurns(all);
+
+  assert.equal(result.changed, false);
+  assert.deepEqual(all.ses_local.items.map((item) => item.id), ['msg_local', 'msg_known']);
+  assert.equal(result.owners.size, 0);
+});
+
+test('pruneForeignDomTurns: accepts seeded owners from in-memory API data', () => {
+  const all = {
+    ses_owner: {
+      updatedAt: 1,
+      items: []
+    },
+    ses_leak: {
+      updatedAt: 2,
+      items: [{ id: 'msg_x', seq: null, fromApi: false, userText: 'dom' }]
+    }
+  };
+
+  const result = pruneForeignDomTurns(all, new Map([['msg_x', 'ses_owner']]));
+
+  assert.equal(result.changed, true);
+  assert.deepEqual(all.ses_owner.items, []);
+  assert.deepEqual(all.ses_leak.items, []);
+  assert.equal(result.owners.get('msg_x'), 'ses_owner');
+});
+
+test('pruneForeignDomTurns: keeps authoritative turns alongside DOM-only owner', () => {
+  const all = {
+    ses_a: {
+      updatedAt: 1,
+      items: [{ id: 'msg_x', seq: null, fromApi: false, userText: 'dom' }]
+    },
+    ses_b: {
+      updatedAt: 2,
+      items: [{ id: 'msg_x', seq: 99, fromApi: true, userText: 'api' }]
+    }
+  };
+
+  const result = pruneForeignDomTurns(all, new Map([['msg_x', 'ses_a']]));
+
+  assert.equal(result.changed, false);
+  assert.deepEqual(all.ses_a.items.map((item) => item.id), ['msg_x']);
+  assert.deepEqual(all.ses_b.items.map((item) => item.id), ['msg_x']);
+  assert.equal(result.owners.get('msg_x'), 'ses_a');
 });

@@ -11,7 +11,7 @@ window.fetch (tap)
   → sessionStore (Map) + sessionReverts
   → schedulePersist → localStorage (oc-qnav-turns-v2)
 
-DOM scan (viewport → timeline → rows)
+DOM scan (bound timeline → rows)
   → extractUserTextFromRow / extractAssistantTextFromRow
   → upsertTurn (DOM-версия; API-текст имеет приоритет)
   → renderRail → ticks / popover / bookmarks
@@ -49,6 +49,8 @@ DOM scan (viewport → timeline → rows)
 
 Viewport валидируется через `getClientRects()` и размеры, без `offsetParent`, чтобы не терять fixed/transformed контейнер. Fallback — только direct child нужного slot, поэтому tool output с `data-scrollable` не подхватывается.
 
+Открытые сессии в OpenCode живут в DOM как отдельные timeline-узлы. При переключении вкладок приложение может вставить новый `[data-timeline-virtual-content]` раньше, чем обновится URL, или наоборот. Поэтому каждый timeline-узел привязывается к `${serverScope}|${sessionId}` через `WeakMap`, а новый неизвестный узел принимается только после `timelineBindMs` стабильности. Сканируются, позиционируются и подсвечиваются строки только привязанного timeline; при рассинхронизации rail скрывается.
+
 `ROW_TYPES` делит row types на user (`UserMessage`), assistant (`AssistantPart`), highlight (`Thinking`, `Error`, `Retry`, `TurnDivider`) и ignored (`Shell`, `Notice`, `TurnGap`, `TurnDiff`, `Activity`, `CompactionQueued`, `bottom-spacer`). Если viewport или timeline отсутствуют, rail скрывается.
 
 Probe независимо диагностирует пропавшие селекторы: один warning на page/session-route со списком missing. Он не чинит DOM и не угадывает новые селекторы.
@@ -61,6 +63,8 @@ Probe независимо диагностирует пропавшие сел�
 - Порядок: ходы с `seq` идут по времени; ходы без `seq` — по `rowIndex/top/id`. Comparator не смешивает tier, чтобы не получить нетранзитивный порядок.
 - Финальный API-текст ассистента с `completed` имеет приоритет над DOM-версией; DOM может обновлять превью во время стриминга.
 - Rail показывает только ходы текущей `sessionId`; закладки хранятся per session.
+- DOM-скан идёт только по timeline, привязанному к текущей session-route. Строки из соседней вкладки OpenCode не могут попасть в чужой `sessionStore`.
+- Message ID имеет одного авторитетного владельца — сессию, подтверждённую API (`fromApi`/`seq`). DOM-only копия в другой сессии отбрасывается, даже если успела сохраниться старой версией скрипта.
 - `is-active` означает «видим на экране», а не курсор.
 
 ## Storage
@@ -92,6 +96,8 @@ Probe независимо диагностирует пропавшие сел�
 - при quota error старые сессии удаляются по одной, затем warning.
 
 Превью в storage: user 120 символов, assistant 160. В UI: user 220, assistant 280.
+
+При старте и при загрузке сессии из storage выполняется консервативная чистка: DOM-only ход (`fromApi:false`, `seq:null`) удаляется, если тот же message ID авторитетно подтверждён за другой сессией. Записи без подтверждения в другой сессии не трогаются.
 
 `sessionStore`, `sessionReverts` и bookmarks пока ключуются только `sessionId`; полный storage scoping по серверу — в планах.
 

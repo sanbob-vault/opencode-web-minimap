@@ -29,6 +29,7 @@ Userscript для навигации по сообщениям в локальн
 ## Возможности
 
 - Rail с тиками по user-сообщениям; synthetic/idle/model-switched/compaction не считаются ходами.
+- Вкладки сессий OpenCode изолированы: промпты из соседних вкладок не переезжают в текущую шкалу.
 - Hover/focus тика — поповер с промптом и превью ответа.
 - Клик — переход к сообщению через `#message-<userMessageID>`; повторный клик повторяет переход.
 - Закладки per session, сохраняются в `localStorage`.
@@ -81,9 +82,9 @@ node --test
 
 `node --test` находит `tests/parser.test.cjs`. В Node 24 вариант `node --test tests/` не принимает каталог как аргумент; используйте auto-discovery или `node --test tests/*.test.cjs`.
 
-Parser-тесты не требуют сборки: в конце parser-блока есть Node-only export, который не срабатывает в браузере.
+Parser-тесты не требуют сборки: в конце parser-блока есть Node-only export, который не срабатывает в браузере. Там же тестируется чистая функция очистки межсессионных DOM-дублей.
 
-Автотесты покрывают только parser. Вручную не проверялись: Tampermonkey/Violentmonkey (установка, обновление, фокус), Firefox, реальный reverse proxy/path-префикс, light-тема на реальных фонах, touch/coarse pointer, undo revert, стриминг, сессии 500+ ходов, quota `localStorage`.
+Автотесты покрывают parser и очистку storage. Вручную не проверялись: Tampermonkey/Violentmonkey (установка, обновление, фокус), Firefox, реальный reverse proxy/path-префикс, light-тема на реальных фонах, touch/coarse pointer, undo revert, стриминг, сессии 500+ ходов, quota `localStorage`.
 
 ## Документация
 

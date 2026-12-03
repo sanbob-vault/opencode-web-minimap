@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.3.2
+// @version      2.3.3
 // @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
 // @author       sanbob-vault
 // @license      MIT
@@ -25,6 +25,7 @@
     minMessages: 1,          // минимум сообщений для показа шкалы
     hashRetryMs: 300,        // пауза перед проверкой/повтором hash-перехода
     hashRetryAttempts: 3,    // сколько раз повторить, если приложение сбросило hash
+    timelineBindMs: 180,     // стабилизация нового timeline перед привязкой к сессии
     maxCachedSessions: 30,   // максимум сессий в localStorage
     userPreviewLimit: 220,
     assistantPreviewLimit: 280
@@ -42,7 +43,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.3.2';
+  const SCRIPT_VERSION = '2.3.3';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -86,6 +87,8 @@
 
   /** @type {Map<string, Map<string, any>>} sessionId -> Map<msgId, turnObj> */
   const sessionStore = new Map();
+  /** @type {Map<string, string>} message ID -> sessionId, подтверждённый API */
+  const turnOwners = new Map();
   /** @type {Map<string, string>} sessionId -> revert messageID (всё, что >= него, скрыто приложением) */
   const sessionReverts = new Map();
   /** @type {Map<string, {baseUrl: string, origin: string, apiPrefix: string, directory: string|null, auth: string|null, updatedAt: number}>} `${serverScope}|${baseUrl}` */
@@ -269,15 +272,64 @@
     }
   };
 
+  const isAuthoritativeTurn = (turn) =>
+    Boolean(turn?.fromApi) || Number.isFinite(turn?.seq);
+
+  const isForeignDomTurn = (sessionId, turn) => {
+    if (!turn?.id || isAuthoritativeTurn(turn)) return false;
+    const owner = turnOwners.get(turn.id);
+    return Boolean(owner && owner !== sessionId);
+  };
+
+  // Убирает DOM-only ходы, которые API подтвердил за другой сессией.
+  // Чистая функция: используется при миграции storage и в тестах.
+  const pruneForeignDomTurns = (all, seedOwners) => {
+    const owners = new Map(seedOwners || []);
+
+    for (const [sessionId, entry] of Object.entries(all || {})) {
+      if (!Array.isArray(entry?.items)) continue;
+      for (const item of entry.items) {
+        if (!item?.id || !isAuthoritativeTurn(item)) continue;
+        if (!owners.has(item.id)) owners.set(item.id, sessionId);
+      }
+    }
+
+    let changed = false;
+    for (const [sessionId, entry] of Object.entries(all || {})) {
+      if (!Array.isArray(entry?.items)) continue;
+      const items = entry.items.filter((item) => {
+        if (!item?.id) return false;
+        const owner = owners.get(item.id);
+        if (owner && owner !== sessionId && !isAuthoritativeTurn(item)) {
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+      if (items.length !== entry.items.length) entry.items = items;
+    }
+
+    return { owners, changed };
+  };
+
   const getSessionMap = (sessionId) => {
     let map = sessionStore.get(sessionId);
     if (!map) {
       map = new Map();
       const all = readJsonStorage(STORAGE_TURNS_KEY, {});
       const saved = all[sessionId];
+      let needsPersist = false;
       if (saved && Array.isArray(saved.items)) {
         for (const item of saved.items) {
           if (!item || !item.id) continue;
+
+          // DOM-only запись могла переехать из соседней вкладки OpenCode.
+          // Если API уже подтвердил этот ID за другой сессией — не загружаем.
+          if (isForeignDomTurn(sessionId, item)) {
+            needsPersist = true;
+            continue;
+          }
+
           map.set(item.id, {
             ...item,
             seq: Number.isFinite(item.seq) ? item.seq : null,
@@ -292,9 +344,12 @@
             assistantText: typeof item.assistantText === 'string' ? item.assistantText : '',
             fromApi: Boolean(item.fromApi)
           });
+
+          if (isAuthoritativeTurn(item)) claimTurnOwner(sessionId, item.id);
         }
       }
       sessionStore.set(sessionId, map);
+      if (needsPersist) schedulePersist(sessionId);
     }
     return map;
   };
@@ -402,9 +457,72 @@
     persistTimer = setTimeout(flushPersist, 450);
   };
 
+  // Запоминает, какой сессии API подтвердил message ID, и убирает
+  // неподтверждённые копии этого ID из других сессий.
+  const claimTurnOwner = (sessionId, id) => {
+    if (!sessionId || !id) return false;
+    if (!turnOwners.has(id)) {
+      turnOwners.set(id, sessionId);
+      return false;
+    }
+    if (turnOwners.get(id) === sessionId) return false;
+
+    let pruned = false;
+    for (const [otherSessionId, map] of sessionStore) {
+      if (otherSessionId === sessionId) continue;
+      const turn = map.get(id);
+      if (!turn || isAuthoritativeTurn(turn)) continue;
+      map.delete(id);
+      schedulePersist(otherSessionId);
+      pruned = true;
+    }
+
+    if (pruned) notifyDataUpdated();
+    return pruned;
+  };
+
+  // Чистит историю, испорченную старой версией скрипта: DOM-only ход,
+  // который API подтвердил за другой сессией, удаляется из storage и памяти.
+  const cleanupMisattributedTurns = () => {
+    const seed = new Map(turnOwners);
+    for (const [sessionId, map] of sessionStore) {
+      for (const [id, turn] of map) {
+        if (!isAuthoritativeTurn(turn) || seed.has(id)) continue;
+        seed.set(id, sessionId);
+      }
+    }
+
+    const all = readJsonStorage(STORAGE_TURNS_KEY, {});
+    const { owners, changed } = pruneForeignDomTurns(all, seed);
+
+    for (const [id, sessionId] of owners) {
+      if (!turnOwners.has(id)) turnOwners.set(id, sessionId);
+    }
+
+    let memoryChanged = false;
+    for (const [sessionId, map] of sessionStore) {
+      for (const [id, turn] of map) {
+        if (!isForeignDomTurn(sessionId, turn)) continue;
+        map.delete(id);
+        memoryChanged = true;
+        schedulePersist(sessionId);
+      }
+    }
+
+    if (changed) writeJsonStorage(STORAGE_TURNS_KEY, all);
+    return changed || memoryChanged;
+  };
+
   const upsertTurn = (sessionId, id, patch) => {
     if (!sessionId || !id) return false;
     if (!scriptEnabled && !isLikelyOpenCodeRoute()) return false;
+
+    if (isAuthoritativeTurn(patch)) {
+      claimTurnOwner(sessionId, id);
+    } else if (turnOwners.has(id) && turnOwners.get(id) !== sessionId) {
+      return false;
+    }
+
     const map = getSessionMap(sessionId);
     const prev = map.get(id) || {
       id,
@@ -587,7 +705,8 @@
       cleanText,
       isLikelyOpenCodeRoute,
       getRouteSessionId,
-      isBaseForCurrentServer
+      isBaseForCurrentServer,
+      pruneForeignDomTurns
     };
     return;
   }
@@ -1209,6 +1328,11 @@
     // --- Состояние UI ---
     let currentSessionId = getSessionId();
     let currentServerScope = getServerScope();
+    let currentRouteKey = `${currentServerScope}|${currentSessionId}`;
+    let activeTimeline = null;
+    let pendingTimeline = null;
+    let timelineBindTimer = 0;
+    const timelineBindings = new WeakMap(); // timeline element -> `${serverScope}|${sessionId}`
     let orderedTurns = [];
     let itemButtons = [];
     let viewport = null;
@@ -1278,8 +1402,97 @@
       return null;
     };
 
-    const getVirtualRows = () => {
-      const container = document.querySelector(SELECTORS.timeline);
+    const findViewportForTimeline = (timeline) => {
+      if (!timeline || !timeline.isConnected) return null;
+      const scroll = timeline.closest('[data-slot="session-timeline-scroll"]');
+      if (!scroll) return null;
+
+      const candidates = [
+        ...scroll.querySelectorAll(':scope > .scroll-view__viewport[data-scrollable]'),
+        ...scroll.querySelectorAll(':scope > .scroll-view__viewport'),
+        ...scroll.querySelectorAll(':scope > [data-scrollable]')
+      ];
+      for (const el of candidates) {
+        if (isUsableViewport(el)) return el;
+      }
+      return null;
+    };
+
+    const getRouteKey = () => `${getServerScope()}|${getSessionId()}`;
+
+    const clearTimelineBindTimer = () => {
+      if (!timelineBindTimer) return;
+      clearTimeout(timelineBindTimer);
+      timelineBindTimer = 0;
+    };
+
+    const scheduleTimelineBindCheck = () => {
+      if (timelineBindTimer) return;
+      timelineBindTimer = setTimeout(() => {
+        timelineBindTimer = 0;
+        renderRail();
+      }, CONFIG.timelineBindMs + 30);
+    };
+
+    // OpenCode держит timeline-узлы открытых вкладок в памяти и может
+    // переставить их раньше, чем обновится URL. Поэтому DOM-узел привязываем
+    // к сессии и сканируем только тот, что принадлежит текущему route.
+    const resolveTimelineForRoute = (routeKey = getRouteKey()) => {
+      const nodes = [...document.querySelectorAll(SELECTORS.timeline)].filter(
+        (el) => el.isConnected
+      );
+      if (nodes.length === 0) {
+        pendingTimeline = null;
+        clearTimelineBindTimer();
+        return null;
+      }
+
+      const bound = nodes.filter((el) => timelineBindings.get(el) === routeKey);
+      if (bound.length > 0) {
+        pendingTimeline = null;
+        clearTimelineBindTimer();
+        return bound[bound.length - 1];
+      }
+
+      // Пока в DOM есть timeline другой сессии, новый узел не трогаем:
+      // приложение ещё не закончило переключение вкладки.
+      if (nodes.some((el) => timelineBindings.has(el))) {
+        pendingTimeline = null;
+        clearTimelineBindTimer();
+        return null;
+      }
+
+      const unknown = nodes.filter((el) => !timelineBindings.has(el));
+      if (unknown.length !== 1) {
+        pendingTimeline = null;
+        clearTimelineBindTimer();
+        return null;
+      }
+
+      const node = unknown[0];
+      const now = Date.now();
+      if (
+        !pendingTimeline ||
+        pendingTimeline.node !== node ||
+        pendingTimeline.routeKey !== routeKey
+      ) {
+        pendingTimeline = { node, routeKey, since: now };
+        scheduleTimelineBindCheck();
+        return null;
+      }
+
+      if (now - pendingTimeline.since < CONFIG.timelineBindMs) {
+        scheduleTimelineBindCheck();
+        return null;
+      }
+
+      timelineBindings.set(node, routeKey);
+      pendingTimeline = null;
+      clearTimelineBindTimer();
+      return node;
+    };
+
+    const getVirtualRows = (container = activeTimeline) => {
       if (!container) return [];
       const rows = [];
       const wrappers = container.querySelectorAll(SELECTORS.rowWrapper);
@@ -1360,8 +1573,14 @@
     };
 
     // --- Сканирование текущего DOM и обновление кэша ---
-    const scanMountedDom = () => {
-      const rows = getVirtualRows();
+    const scanMountedDom = (timeline = activeTimeline) => {
+      if (!timeline || !timeline.isConnected) return false;
+
+      const routeKey = getRouteKey();
+      if (timelineBindings.get(timeline) !== routeKey) return false;
+      if (`${currentServerScope}|${currentSessionId}` !== routeKey) return false;
+
+      const rows = getVirtualRows(timeline);
       let changed = false;
 
       for (const row of rows) {
@@ -1520,7 +1739,10 @@
     const getOrderedTurns = () => {
       const map = getSessionMap(currentSessionId);
       const list = [...map.values()].filter(
-        (t) => (t.userText || Number.isFinite(t.seq)) && !isRevertedTurn(currentSessionId, t.id)
+        (t) =>
+          (t.userText || Number.isFinite(t.seq)) &&
+          !isRevertedTurn(currentSessionId, t.id) &&
+          !isForeignDomTurn(currentSessionId, t)
       );
 
       // Детерминированный порядок: API-ходы с seq идут по времени; ходы без seq
@@ -1763,11 +1985,14 @@
 
     // --- Нативная hash-навигация: приложение само обрабатывает #message-<id> ---
     const findTurnRow = (id) => {
-      const byId = document.getElementById(`message-${id}`);
+      const root = activeTimeline?.isConnected ? activeTimeline : null;
+      const byId = root
+        ? root.querySelector(`#${CSS.escape(`message-${id}`)}`)
+        : document.getElementById(`message-${id}`);
       if (byId) return byId;
 
-      return document.querySelector(
-        `${SELECTORS.timeline} [data-message-id="${CSS.escape(id)}"]`
+      return (root || document).querySelector(
+        `[data-message-id="${CSS.escape(id)}"]`
       );
     };
 
@@ -1778,7 +2003,9 @@
         return;
       }
 
-      const container = document.querySelector(SELECTORS.timeline);
+      const container = activeTimeline?.isConnected
+        ? activeTimeline
+        : document.querySelector(SELECTORS.timeline);
       if (!container) return;
 
       let timer = 0;
@@ -1870,7 +2097,9 @@
         }
       };
 
-      const vp = findViewport();
+      const vp = activeTimeline?.isConnected
+        ? findViewportForTimeline(activeTimeline)
+        : findViewport();
       if (vp) {
         vp.addEventListener('wheel', onInterrupt, { passive: true });
         vp.addEventListener('pointerdown', onInterrupt, { passive: true });
@@ -1926,12 +2155,13 @@
     let timelineObserverTarget = null;
     let textScanTimer = 0;
 
-    const observeTimelineText = () => {
-      const timeline = document.querySelector(SELECTORS.timeline);
-      if (!timeline || timeline === timelineObserverTarget) return;
+    const observeTimelineText = (timeline = activeTimeline) => {
+      if (timeline === timelineObserverTarget) return;
 
       timelineObserver?.disconnect();
       timelineObserverTarget = timeline;
+      if (!timeline) return;
+
       timelineObserver = new MutationObserver(() => {
         // Троттлинг: во время стриминга сканируем не чаще раза в 250 мс.
         if (textScanTimer) return;
@@ -2108,28 +2338,43 @@
     const renderRail = () => {
       const sid = getSessionId();
       const scope = getServerScope();
-      if (sid !== currentSessionId || scope !== currentServerScope) {
+      const routeKey = `${scope}|${sid}`;
+      if (routeKey !== currentRouteKey) {
         hashNavToken += 1;
         stopHashRetry();
         currentSessionId = sid;
         currentServerScope = scope;
+        currentRouteKey = routeKey;
+        activeTimeline = null;
+        pendingTimeline = null;
+        clearTimelineBindTimer();
+        attachViewport(null);
+        observeTimelineText(null);
         hidePopover();
         lastRenderedSig = '';
         resetProbe();
       }
 
-      const vp = findViewport();
-      attachViewport(vp);
+      // Гидратацию запускаем сразу: пока timeline переключается, API уже
+      // может вернуть историю новой сессии.
+      tryHydrateFromApi(currentSessionId);
 
-      if (!vp || !document.querySelector(SELECTORS.timeline)) {
+      const timeline = resolveTimelineForRoute(routeKey);
+      const vp = timeline ? findViewportForTimeline(timeline) : null;
+
+      if (!timeline || !vp) {
+        activeTimeline = null;
+        attachViewport(null);
+        observeTimelineText(null);
         root.style.display = 'none';
         hidePopover();
         return;
       }
 
-      scanMountedDom();
-      observeTimelineText();
-      tryHydrateFromApi(currentSessionId);
+      activeTimeline = timeline;
+      attachViewport(vp);
+      scanMountedDom(timeline);
+      observeTimelineText(timeline);
       maybeScheduleEarlyProbe();
 
       // Запоминаем позицию рейла и hover до возможной перестройки.
@@ -2280,8 +2525,18 @@
     const scheduleScan = (delay = 160) => {
       clearTimeout(scanTimer);
       scanTimer = setTimeout(() => {
+        const routeKey = getRouteKey();
+        if (
+          routeKey !== currentRouteKey ||
+          !activeTimeline ||
+          timelineBindings.get(activeTimeline) !== routeKey
+        ) {
+          scheduleRescan(0);
+          return;
+        }
+
         const beforeIds = orderedTurns.map((t) => t.id).join('|');
-        if (!scanMountedDom()) {
+        if (!scanMountedDom(activeTimeline)) {
           updateTickLabels();
           updateActiveTicks();
           return;
@@ -2405,6 +2660,7 @@
     sessionStore.clear();
     sessionReverts.clear();
     pendingAssistants.clear();
+    turnOwners.clear();
     dirtySessions.clear();
     apiMetaByBase.clear();
     sessionApiBase.clear();
@@ -2435,6 +2691,7 @@
 
     scriptEnabled = true;
     if (tapInstalled) tapEnabled = true;
+    cleanupMisattributedTurns();
     schedulePersist();
     bootUi();
   };
