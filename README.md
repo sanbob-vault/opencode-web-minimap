@@ -6,6 +6,8 @@
 
 Hover a tick to preview the prompt and the reply, click to jump to the message, bookmark to keep it at hand.
 
+*Unofficial community project, not affiliated with OpenCode.*
+
 [![Version](https://img.shields.io/badge/userscript-v2.4.4-4c8ddc)](https://github.com/sanbob-vault/opencode-web-minimap/releases)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 [![OpenCode](https://img.shields.io/badge/OpenCode-2.2.6%2B-c7a4f5)](https://opencode.ai)
@@ -23,6 +25,8 @@ Hover a tick to preview the prompt and the reply, click to jump to the message, 
 A userscript for navigating messages in the local OpenCode web UI. It draws a compact rail on the side of the chat: one tick per user turn, prompt and response previews, bookmarks, and navigation via the `#message-<id>` hash.
 
 History is loaded from the local API, so the rail works with long sessions regardless of which messages are currently mounted on screen.
+
+> OpenCode can already move between messages on its own: **Jump to message** (`Ctrl+Alt+G`, `⌘⌥G`) opens a searchable list of sent prompts, and **Previous message** / **Next message** (`Ctrl+Alt+[` / `Ctrl+Alt+]`, `⌘⌥[` / `⌘⌥]` on macOS) step through user turns. The command palette (`Ctrl+K`, `⌘K`) lists these alongside Undo, Redo and Fork, and every shortcut is remappable in Settings → Shortcuts. The minimap adds the visual rail, previews and bookmarks on top — it does not replace any of this.
 
 ## Features
 
