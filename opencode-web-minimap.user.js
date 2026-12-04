@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         OpenCode Web Minimap
 // @namespace    http://tampermonkey.net/
-// @version      2.4.3
-// @description  Элегантная навигация по сообщениям в локальном OpenCode с поддержкой виртуального скролла
+// @version      2.4.4
+// @description  Elegant message navigation for the local OpenCode web UI, built for virtual scrolling
 // @author       sanbob-vault
 // @license      MIT
 // @homepageURL  https://github.com/sanbob-vault/opencode-web-minimap
@@ -50,7 +50,7 @@
     maxSerializedChars: 2_000_000
   };
 
-  const SCRIPT_VERSION = '2.4.3';
+  const SCRIPT_VERSION = '2.4.4';
 
   const SELECTORS = {
     viewport: '[data-slot="session-timeline-scroll"] > .scroll-view__viewport[data-scrollable]',
@@ -689,7 +689,7 @@
       if (writeJsonStorage(STORAGE_TURNS_KEY, all)) return;
     }
 
-    console.warn('[OpenCode Minimap] Не удалось сохранить историю: превышена квота localStorage');
+    console.warn('[OpenCode Minimap] Failed to save history: localStorage quota exceeded');
   };
 
   const schedulePersist = (sessionId) => {
@@ -1357,7 +1357,7 @@
         lastUserIds.set(sid, message.id);
         if (upsertTurn(sid, message.id, {
           seq: message.created,
-          userText: message.text || '(без текста)',
+          userText: message.text || '(no text)',
           fromApi: true
         })) {
           anyChange = true;
@@ -1635,7 +1635,7 @@
       tapInstalled = false;
       tapEnabled = false;
       tappedFetch = null;
-      console.warn('[OpenCode Minimap] Не удалось установить fetch tap:', error);
+      console.warn('[OpenCode Minimap] Failed to install the fetch tap:', error);
     }
   };
 
@@ -2044,7 +2044,7 @@
     const rail = document.createElement('div');
     rail.className = 'oc-qnav-rail';
     rail.setAttribute('role', 'navigation');
-    rail.setAttribute('aria-label', 'Навигация по сообщениям');
+    rail.setAttribute('aria-label', 'Message navigation');
     root.appendChild(rail);
 
     const popover = document.createElement('div');
@@ -2052,7 +2052,7 @@
     popover.innerHTML = `
       <div class="oc-qnav-pop-head">
         <div class="oc-qnav-pop-title"></div>
-        <button type="button" class="oc-qnav-bookmark-btn" title="Закладка" aria-label="Закладка" aria-pressed="false">
+        <button type="button" class="oc-qnav-bookmark-btn" title="Bookmark" aria-label="Bookmark" aria-pressed="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
           </svg>
@@ -2119,7 +2119,7 @@
       const all = readJsonStorage(STORAGE_BOOKMARKS_KEY, {});
       all[currentSessionId] = [...set];
       if (!writeJsonStorage(STORAGE_BOOKMARKS_KEY, all)) {
-        console.warn('[OpenCode Minimap] Не удалось сохранить закладки: превышена квота localStorage');
+        console.warn('[OpenCode Minimap] Failed to save bookmarks: localStorage quota exceeded');
       }
 
       return set.has(msgId);
@@ -2869,7 +2869,7 @@
         const preview = cleanText(turn.userText || '', 60);
         btn.setAttribute(
           'aria-label',
-          preview ? `Сообщение ${i + 1}: ${preview}` : `Сообщение ${i + 1}`
+          preview ? `Message ${i + 1}: ${preview}` : `Message ${i + 1}`
         );
       });
     };
@@ -2950,13 +2950,13 @@
     // --- Поповер ---
     const renderPopoverContent = (turn, index) => {
       const isBookmarked = getBookmarks().has(turn.id);
-      popTitle.textContent = turn.userText || `Сообщение #${index + 1}`;
+      popTitle.textContent = turn.userText || `Message #${index + 1}`;
 
       if (turn.assistantText) {
         popBody.textContent = turn.assistantText;
         popBody.classList.remove('is-empty');
       } else {
-        popBody.textContent = 'Ответ ещё не загружен в превью';
+        popBody.textContent = 'Response preview not loaded yet';
         popBody.classList.add('is-empty');
       }
 
@@ -3200,7 +3200,7 @@
         // Очистка hash приложением — это отказ, а не временная ошибка.
         if (location.hash !== hash) {
           stopPolling();
-          console.info('[OpenCode Minimap] hash изменён приложением, ожидание остановлено');
+          console.info('[OpenCode Minimap] hash was changed by the app, verification stopped');
           return;
         }
 
@@ -3215,7 +3215,7 @@
         if (performance.now() >= deadline) {
           stopPolling();
           console.warn(
-            `[OpenCode Minimap] сообщение ${turn.id} не стало видимым за ${CONFIG.verifyTimeoutMs} мс`
+            `[OpenCode Minimap] message ${turn.id} did not become visible within ${CONFIG.verifyTimeoutMs} ms`
           );
           return;
         }
@@ -3256,7 +3256,7 @@
         if (performance.now() - resetStarted >= REPEAT_RESET_TIMEOUT_MS) {
           stopPolling();
           history.replaceState(history.state, '', base);
-          console.warn(`[OpenCode Minimap] не удалось сбросить hash для ${turn.id}`);
+          console.warn(`[OpenCode Minimap] failed to reset the hash for ${turn.id}`);
           return;
         }
         repeatRaf = requestAnimationFrame(waitForReset);
@@ -3411,7 +3411,7 @@
       if (!timeline) missing.push('timeline');
 
       if (missing.length > 0) {
-        warnProbe('DOM anchors отсутствуют', {
+        warnProbe('DOM anchors are missing', {
           missing,
           composer: Boolean(composer),
           bottomSpacer
@@ -3420,7 +3420,7 @@
       }
 
       if (realRowWrappers.length > 0 && messages.length === 0) {
-        warnProbe('строки есть, но data-message-id не распознан', {
+        warnProbe('rows are present, but data-message-id is not recognized', {
           missing: ['data-message-id'],
           rowWrappers: rowWrappers.length
         });
@@ -3428,7 +3428,7 @@
       }
 
       if (messages.length > 0 && rowWrappers.length === 0) {
-        warnProbe('сообщения есть, но data-timeline-key не распознан', {
+        warnProbe('messages are present, but data-timeline-key is not recognized', {
           missing: ['data-timeline-key'],
           messages: messages.length
         });
@@ -3436,7 +3436,7 @@
       }
 
       if (rowWrappers.length > 0 && messages.length > 0 && knownRows === 0) {
-        warnProbe('строки есть, но data-timeline-row не распознан', {
+        warnProbe('rows are present, but data-timeline-row is not recognized', {
           missing: ['data-timeline-row'],
           rowWrappers: rowWrappers.length,
           messages: messages.length
@@ -3446,11 +3446,11 @@
 
       if (realRowWrappers.length === 0) {
         if (composer && bottomSpacer) {
-          infoProbe('пустая сессия: строк нет, composer и bottom-spacer на месте');
+          infoProbe('empty session: no rows, composer and bottom-spacer are in place');
           return;
         }
         if (composer && !bottomSpacer) {
-          warnProbe('строк и bottom-spacer нет — row-селекторы или загрузка', {
+          warnProbe('no rows and no bottom-spacer — row selectors or loading', {
             missing: ['data-timeline-key', 'data-timeline-row', 'bottom-spacer'],
             composer: true
           });
@@ -3459,7 +3459,7 @@
       }
 
       if (!composer) {
-        infoProbe('composer не найден: селектор мог измениться');
+        infoProbe('composer not found: the selector may have changed');
       }
     };
 
@@ -3584,7 +3584,7 @@
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'oc-qnav-item';
-        btn.setAttribute('aria-label', `Сообщение ${i + 1}`);
+        btn.setAttribute('aria-label', `Message ${i + 1}`);
 
         const bar = document.createElement('span');
         bar.className = 'oc-qnav-bar';
