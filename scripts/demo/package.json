@@ -1,0 +1,10 @@
+{
+  "name": "opencode-web-minimap-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Records the README demo GIF from the real web UI (see README.md)",
+  "type": "commonjs",
+  "dependencies": {
+    "puppeteer-core": "^26.0.0"
+  }
+}

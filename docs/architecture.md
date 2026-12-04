@@ -176,4 +176,6 @@ node --test
 
 `node --test` discovers `tests/parser.test.cjs`. On Node 24, `node --test tests/` does not accept a directory as an argument; use auto-discovery or `node --test tests/*.test.cjs`.
 
+The README demo (`docs/demo.gif`) is a recording of the real script in the real web UI, produced from a scratch OpenCode server and a seeded synthetic session: `sh scripts/demo/serve.sh` → `node scripts/demo/seed.mjs <sessionId>` → `node scripts/demo/record.mjs <sessionId>` → `FRAMES=/tmp/opencode/demo-live-frames sh scripts/demo/encode.sh`. Needs Chromium at `/usr/bin/chromium`, `ffmpeg` and `gifsicle`. The page is never modified while recording: the drawn cursor (headless pointers are not captured) is the only overlay, and every interaction is a real event.
+
 Parser tests need no build step: the parser block ends with a Node-only export that never triggers in the browser. The tests cover the parser, SSE chunk/CRLF handling, SSE prefiltering, storage cleanup, commit planning for forked IDs, cutoff preservation, DOM-scan hold gating, reconcile delay bounds, SSE backoff, and the pure function that cleans cross-session DOM duplicates.

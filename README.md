@@ -14,9 +14,9 @@ Hover a tick to preview the prompt and the reply, click to jump to the message, 
 [![Browsers](https://img.shields.io/badge/browsers-Chromium%20%C2%B7%20Firefox-f5a623)](#requirements)
 [![Manager](https://img.shields.io/badge/Tampermonkey%20%7C%20Violentmonkey-required-e05d44)](#installation)
 
-<img src="docs/screenshot.png" width="960" alt="OpenCode web UI with the minimap rail on the left and the preview popover open over the third tick, showing the prompt and the reply preview" />
+<img src="docs/demo.gif" width="960" alt="OpenCode web UI with the minimap rail on the left: the cursor hovers a tick, a popover previews the prompt and the reply, and a click jumps the chat to that message" />
 
-*The rail sits in the left gutter of the chat. The popover shows the prompt and a response preview; the bookmark button lives in its corner.*
+*The rail sits in the left gutter of the chat — one tick per user turn. Hovering a tick previews the prompt and the reply; clicking jumps to the message.*
 
 </div>
 
